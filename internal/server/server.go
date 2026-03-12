@@ -16,6 +16,7 @@ import (
 	"github.com/openjobspec/ojs-go-backend-common/debugger"
 	commonmw "github.com/openjobspec/ojs-go-backend-common/middleware"
 	ojsotel "github.com/openjobspec/ojs-go-backend-common/otel"
+	"github.com/openjobspec/ojs-go-backend-common/registry"
 
 	"github.com/openjobspec/ojs-backend-redis/internal/admin"
 	"github.com/openjobspec/ojs-backend-redis/internal/api"
@@ -159,6 +160,18 @@ func NewRouterWithRealtime(backend core.Backend, cfg Config, publisher core.Even
 	r.Post("/ojs/v1/admin/dead-letter/{id}/retry", adminHandler.RetryDeadLetter)
 	r.Delete("/ojs/v1/admin/dead-letter/{id}", adminHandler.DeleteDeadLetter)
 	r.Post("/ojs/v1/admin/dead-letter/retry", adminHandler.BulkRetryDeadLetter)
+
+	// Schema registry API
+	schemaRegistry := registry.NewSchemaRegistry()
+	schemaHandler := registry.NewSchemaHandler(schemaRegistry)
+	r.Post("/ojs/v1/schemas", schemaHandler.HandleRegister)
+	r.Get("/ojs/v1/schemas/{jobType}", schemaHandler.HandleGetLatest)
+	r.Get("/ojs/v1/schemas/{jobType}/versions", schemaHandler.HandleListVersions)
+	r.Get("/ojs/v1/schemas/{jobType}/versions/{version}", schemaHandler.HandleGetVersion)
+	r.Post("/ojs/v1/schemas/{jobType}/validate", schemaHandler.HandleValidate)
+	r.Put("/ojs/v1/schemas/{jobType}/compatibility", schemaHandler.HandleSetCompatibility)
+	r.Delete("/ojs/v1/schemas/{jobType}", schemaHandler.HandleDelete)
+	r.Delete("/ojs/v1/schemas/{jobType}/versions/{version}", schemaHandler.HandleDelete)
 
 	// Admin UI (embedded SPA)
 	r.Handle("/ojs/admin", http.RedirectHandler("/ojs/admin/", http.StatusMovedPermanently))
