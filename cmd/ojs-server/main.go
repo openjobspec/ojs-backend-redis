@@ -49,7 +49,11 @@ func main() {
 	defer func() { _ = otelShutdown(context.Background()) }()
 
 	// Connect to Redis
-	backend, err := redis.New(cfg.RedisURL)
+	backend, err := redis.New(redis.BackendConfig{
+		RedisURL:     cfg.RedisURL,
+		PoolSize:     cfg.RedisPoolSize,
+		MinIdleConns: cfg.RedisMinIdleConns,
+	})
 	if err != nil {
 		slog.Error("failed to connect to Redis", "error", err)
 		os.Exit(1)

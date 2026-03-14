@@ -27,7 +27,7 @@ func setupTestBackend(t *testing.T) *RedisBackend {
 	endpoint, err := redisC.Endpoint(ctx, "")
 	require.NoError(t, err)
 
-	backend, err := New("redis://" + endpoint)
+	backend, err := New(BackendConfig{RedisURL: "redis://" + endpoint})
 	require.NoError(t, err)
 	t.Cleanup(func() { backend.Close() })
 
