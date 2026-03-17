@@ -167,12 +167,16 @@ func (b *RedisBackend) Push(ctx context.Context, job *core.Job) (*core.Job, erro
 	}
 
 	// Record history event
-	b.RecordEvent(ctx, core.NewHistoryEvent(job.ID, core.HistoryEventJobCreated,
-		core.ClientActor(""), map[string]any{"queue": job.Queue, "type": job.Type}))
+	if err := b.RecordEvent(ctx, core.NewHistoryEvent(job.ID, core.HistoryEventJobCreated,
+		core.ClientActor(""), map[string]any{"queue": job.Queue, "type": job.Type})); err != nil {
+		slog.Warn("failed to record job created event", "job_id", job.ID, "error", err)
+	}
 
 	// Track parent-child lineage
 	if job.ParentID != "" {
-		b.client.SAdd(ctx, childrenKeyPrefix+job.ParentID, job.ID)
+		if err := b.client.SAdd(ctx, childrenKeyPrefix+job.ParentID, job.ID).Err(); err != nil {
+			slog.Warn("failed to track parent-child lineage", "job_id", job.ID, "parent_id", job.ParentID, "error", err)
+		}
 	}
 
 	return job, nil
@@ -332,11 +336,15 @@ func (b *RedisBackend) Ack(ctx context.Context, jobID string, result []byte) (*c
 	}
 
 	// Delete checkpoint on completion
-	b.DeleteCheckpoint(ctx, jobID)
+	if err := b.DeleteCheckpoint(ctx, jobID); err != nil {
+		slog.Warn("failed to delete checkpoint after ack", "job_id", jobID, "error", err)
+	}
 
 	// Record history
-	b.RecordEvent(ctx, core.NewHistoryEvent(jobID, core.HistoryEventAttemptCompleted,
-		core.SystemActor(), map[string]any{"state": core.StateCompleted}))
+	if err := b.RecordEvent(ctx, core.NewHistoryEvent(jobID, core.HistoryEventAttemptCompleted,
+		core.SystemActor(), map[string]any{"state": core.StateCompleted})); err != nil {
+		slog.Warn("failed to record completion event", "job_id", jobID, "error", err)
+	}
 
 	return &core.AckResponse{
 		Acknowledged: true,
@@ -577,10 +585,12 @@ func (b *RedisBackend) Nack(ctx context.Context, jobID string, jobErr *core.JobE
 	if jobErr != nil {
 		errMsg = jobErr.Message
 	}
-	b.RecordEvent(ctx, core.NewHistoryEvent(jobID, core.HistoryEventAttemptFailed,
+	if err := b.RecordEvent(ctx, core.NewHistoryEvent(jobID, core.HistoryEventAttemptFailed,
 		core.SystemActor(), map[string]any{
 			"attempt": newAttempt, "will_retry": true, "error": errMsg,
-		}))
+		})); err != nil {
+		slog.Warn("failed to record failure event", "job_id", jobID, "error", err)
+	}
 
 	return &core.NackResponse{
 		ID:         jobID,
@@ -632,8 +642,10 @@ func (b *RedisBackend) Cancel(ctx context.Context, jobID string) (*core.Job, err
 		)
 	}
 
-	b.RecordEvent(ctx, core.NewHistoryEvent(jobID, core.HistoryEventCancelled,
-		core.ClientActor(""), nil))
+	if err := b.RecordEvent(ctx, core.NewHistoryEvent(jobID, core.HistoryEventCancelled,
+		core.ClientActor(""), nil)); err != nil {
+		slog.Warn("failed to record cancellation event", "job_id", jobID, "error", err)
+	}
 
 	return b.Info(ctx, jobID)
 }
