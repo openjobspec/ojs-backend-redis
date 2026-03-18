@@ -1,4 +1,5 @@
 # ojs-backend-redis
+[![Stability: stable](https://img.shields.io/badge/stability-stable-brightgreen.svg)](https://github.com/openjobspec/openjobspec/blob/main/STABILITY.md)
 
 ![CI](https://github.com/openjobspec/ojs-backend-redis/actions/workflows/ci.yml/badge.svg)
 ![Conformance](https://github.com/openjobspec/ojs-backend-redis/raw/main/.github/badges/conformance.svg)
