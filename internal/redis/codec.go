@@ -138,7 +138,11 @@ func hashToJob(data map[string]string) *core.Job {
 		}
 	}
 	if v, ok := data["attempt"]; ok {
-		job.Attempt, _ = strconv.Atoi(v)
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			slog.Warn("codec: invalid attempt value", "job_id", job.ID, "value", v, "error", err)
+		}
+		job.Attempt = n
 	}
 	if v, ok := data["max_attempts"]; ok && v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -221,7 +225,11 @@ func hashToJob(data map[string]string) *core.Job {
 		job.WorkflowID = v
 	}
 	if v, ok := data["workflow_step"]; ok && v != "" {
-		job.WorkflowStep, _ = strconv.Atoi(v)
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			slog.Warn("codec: invalid workflow_step value", "job_id", job.ID, "value", v, "error", err)
+		}
+		job.WorkflowStep = n
 	}
 	if v, ok := data["parent_results"]; ok && v != "" {
 		var pr []json.RawMessage

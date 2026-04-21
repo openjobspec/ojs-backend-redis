@@ -19,7 +19,7 @@ func testBackend(t *testing.T) *RedisBackend {
 	if url == "" {
 		t.Skip("REDIS_URL not set, skipping integration test")
 	}
-	b, err := New(url)
+	b, err := New(BackendConfig{RedisURL: url})
 	if err != nil {
 		t.Skipf("cannot connect to Redis: %v", err)
 	}
@@ -31,6 +31,11 @@ func testBackend(t *testing.T) *RedisBackend {
 	// Flush before test to start clean
 	b.client.FlushDB(context.Background())
 	return b
+}
+
+// newTestBackend is an alias for testBackend used by history_test.go.
+func newTestBackend(t *testing.T) *RedisBackend {
+	return testBackend(t)
 }
 
 func TestIntegration_PushAndInfo(t *testing.T) {

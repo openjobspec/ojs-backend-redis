@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"log/slog"
 	"sort"
 	"strconv"
 	"time"
@@ -69,7 +70,10 @@ func (b *RedisBackend) ListWorkers(ctx context.Context, limit, offset int) ([]*c
 			directive = "continue"
 		}
 
-		activeJobs, _ := strconv.Atoi(data["active_jobs"])
+		activeJobs, err := strconv.Atoi(data["active_jobs"])
+		if err != nil && data["active_jobs"] != "" {
+			slog.Warn("admin: invalid active_jobs value", "value", data["active_jobs"], "error", err)
+		}
 		lastHeartbeat := data["last_heartbeat"]
 
 		state := "running"
