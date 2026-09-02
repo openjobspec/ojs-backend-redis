@@ -1,73 +1,73 @@
--- promote.lua: Atomic batch promotion from sorted set
+-- promote.lua: atomically promote due scheduled/retryable jobs.
 --
--- Promotes all due jobs from a time-based sorted set (scheduled or retry)
--- to their respective available queues. Called periodically by the scheduler
--- goroutine. Handles orphan entries (jobs whose hash was deleted) by
--- cleaning them from the source set without error.
---
--- State transitions: scheduled → available, retryable → available
---
--- Pre-conditions:
---   - Source sorted set contains job IDs scored by due-time in milliseconds
---   - Job hashes exist for non-orphan entries with "queue" and "priority"
---
--- Post-conditions:
---   - All jobs with score <= now_ms moved to their queue's available ZSET
---   - Job state set to "available", enqueued_at updated
---   - Orphan entries (missing job hash) removed from source set
---   - Returns count of successfully promoted jobs
---
--- Atomicity: Entire batch promotion runs in one Lua execution. No job can
--- be fetched mid-promotion, and no concurrent promote can process the same
--- entries (ZRANGEBYSCORE + ZREM are sequential within the script).
---
--- Priority scoring: score = (100 - priority) * 1e15 + now_ms
--- Preserves original priority when re-entering the available queue.
---
--- KEYS[1] = source sorted set key (e.g. ojs:scheduled or ojs:retry)
--- ARGV[1] = now_ms (entries with score <= now_ms are due)
--- ARGV[2] = now_formatted (for enqueued_at timestamp)
--- Returns: {0, count}
+-- The full due batch is validated before any source entry is removed, so a
+-- wrong-type destination cannot leave an earlier job partially promoted.
 
 local source_key = KEYS[1]
 local now_ms = tonumber(ARGV[1])
 local now_formatted = ARGV[2]
-
 local prefix = "ojs:"
-local count = 0
 
--- Get all due entries
+local function key_type(key)
+    return redis.call("TYPE", key).ok
+end
+
+local source_type = key_type(source_key)
+if source_type ~= "none" and source_type ~= "zset" then
+    return redis.error_reply("promotion source key must be a sorted set")
+end
+if now_ms == nil then
+    return redis.error_reply("promotion now_ms must be numeric")
+end
+
+local expected_state = "scheduled"
+if source_key == prefix .. "retry" then
+    expected_state = "retryable"
+end
+
 local ids = redis.call("ZRANGEBYSCORE", source_key, "0", tostring(now_ms))
-
+local plans = {}
 for _, job_id in ipairs(ids) do
-    local data = redis.call("HGETALL", prefix .. "job:" .. job_id)
-    if #data == 0 then
-        -- Orphan entry, remove from source
-        redis.call("ZREM", source_key, job_id)
+    local job_key = prefix .. "job:" .. job_id
+    local job_type = key_type(job_key)
+    if job_type == "none" then
+        plans[#plans + 1] = {id = job_id, stale = true}
+    elseif job_type ~= "hash" then
+        return redis.error_reply("promotion job key must be a hash")
     else
-        -- Parse hash
-        local job = {}
-        for i = 1, #data, 2 do
-            job[data[i]] = data[i + 1]
+        local state = redis.call("HGET", job_key, "state") or ""
+        if state ~= expected_state then
+            plans[#plans + 1] = {id = job_id, stale = true}
+        else
+            local queue = redis.call("HGET", job_key, "queue") or ""
+            if queue == "" then
+                return redis.error_reply("promotion job queue is missing")
+            end
+            local available_key = prefix .. "queue:" .. queue .. ":available"
+            local available_type = key_type(available_key)
+            if available_type ~= "none" and available_type ~= "zset" then
+                return redis.error_reply("promotion available key must be a sorted set")
+            end
+            local priority = tonumber(redis.call("HGET", job_key, "priority") or "0") or 0
+            plans[#plans + 1] = {
+                id = job_id,
+                job_key = job_key,
+                available_key = available_key,
+                score = (100 - priority) * 1e15 + now_ms,
+            }
         end
-
-        local queue = job["queue"]
-        local priority = tonumber(job["priority"]) or 0
-        local score = (100 - priority) * 1e15 + now_ms
-
-        -- Remove from source
-        redis.call("ZREM", source_key, job_id)
-
-        -- Update state to available
-        redis.call("HSET", prefix .. "job:" .. job_id,
-            "state", "available",
-            "enqueued_at", now_formatted)
-
-        -- Add to available queue
-        redis.call("ZADD", prefix .. "queue:" .. queue .. ":available", score, job_id)
-
-        count = count + 1
     end
 end
 
+local count = 0
+for _, plan in ipairs(plans) do
+    redis.call("ZREM", source_key, plan.id)
+    if not plan.stale then
+        redis.call("HSET", plan.job_key,
+            "state", "available",
+            "enqueued_at", now_formatted)
+        redis.call("ZADD", plan.available_key, plan.score, plan.id)
+        count = count + 1
+    end
+end
 return {0, count}

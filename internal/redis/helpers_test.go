@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"sort"
 	"testing"
 	"time"
 
@@ -170,28 +169,23 @@ func TestComputeScoreFromHash(t *testing.T) {
 
 // --- computeFingerprint tests ---
 
-// expectedFingerprint computes the expected SHA256 fingerprint given sorted keys and the job fields.
+// expectedFingerprint mirrors the specification's canonical JSON object.
 func expectedFingerprint(job *core.Job, keys []string) string {
-	h := sha256.New()
-	sorted := make([]string, len(keys))
-	copy(sorted, keys)
-	sort.Strings(sorted)
-	for _, key := range sorted {
+	canonical := map[string]any{"type": job.Type}
+	for _, key := range keys {
 		switch key {
 		case "type":
-			h.Write([]byte("type:"))
-			h.Write([]byte(job.Type))
 		case "args":
-			h.Write([]byte("args:"))
-			if job.Args != nil {
-				h.Write(job.Args)
-			}
+			var args any
+			_ = json.Unmarshal(job.Args, &args)
+			canonical["args"] = args
 		case "queue":
-			h.Write([]byte("queue:"))
-			h.Write([]byte(job.Queue))
+			canonical["queue"] = job.Queue
 		}
 	}
-	return fmt.Sprintf("%x", h.Sum(nil))
+	encoded, _ := json.Marshal(canonical)
+	sum := sha256.Sum256(encoded)
+	return fmt.Sprintf("%x", sum[:])
 }
 
 func TestComputeFingerprint(t *testing.T) {
@@ -199,7 +193,7 @@ func TestComputeFingerprint(t *testing.T) {
 		name       string
 		job        *core.Job
 		wantKeys   []string // keys used to compute expected fingerprint
-		useDefault bool     // if true, wantKeys = {"type", "args"}
+		useDefault bool     // if true, wantKeys = {"type"}
 	}{
 		{
 			name: "default keys when Unique.Keys is empty",
@@ -264,7 +258,7 @@ func TestComputeFingerprint(t *testing.T) {
 			got := computeFingerprint(tt.job)
 			keys := tt.wantKeys
 			if tt.useDefault {
-				keys = []string{"type", "args"}
+				keys = []string{"type"}
 			}
 			want := expectedFingerprint(tt.job, keys)
 			if got != want {

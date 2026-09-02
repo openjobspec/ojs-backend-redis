@@ -1,7 +1,9 @@
 package redis
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -48,30 +50,227 @@ func computeScoreFromHash(data map[string]string, now time.Time) float64 {
 	return computeScore(nil, now)
 }
 
-// computeFingerprint generates a SHA256 fingerprint for unique job deduplication.
+// computeFingerprint generates the canonical SHA256 fingerprint for unique job
+// deduplication. Validation errors return an empty fingerprint; enqueue paths
+// call canonicalFingerprint directly so they can report the error.
 func computeFingerprint(job *core.Job) string {
-	h := sha256.New()
-	keys := job.Unique.Keys
-	if len(keys) == 0 {
-		keys = []string{"type", "args"}
+	fingerprint, _ := canonicalFingerprint(job)
+	return fingerprint
+}
+
+func canonicalFingerprint(job *core.Job) (string, error) {
+	if job == nil || job.Unique == nil {
+		return "", fmt.Errorf("unique policy is required")
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		switch key {
+
+	dimensions, argsKeys, metaKeys := core.UniquePolicyParts(job.Unique)
+	if len(dimensions) == 0 {
+		dimensions = []string{"type"}
+	}
+
+	canonical := map[string]any{"type": job.Type}
+	for _, dimension := range dimensions {
+		switch dimension {
 		case "type":
-			h.Write([]byte("type:"))
-			h.Write([]byte(job.Type))
-		case "args":
-			h.Write([]byte("args:"))
-			if job.Args != nil {
-				h.Write(job.Args)
-			}
+			// Type is always present, even when omitted by the caller.
 		case "queue":
-			h.Write([]byte("queue:"))
-			h.Write([]byte(job.Queue))
+			canonical["queue"] = job.Queue
+		case "args":
+			args, err := decodeCanonicalJSON(job.Args, "args")
+			if err != nil {
+				return "", err
+			}
+			selected, err := selectUniqueArgs(args, argsKeys)
+			if err != nil {
+				return "", err
+			}
+			canonical["args"] = selected
+		case "meta":
+			meta, err := decodeCanonicalObject(job.Meta, "meta")
+			if err != nil {
+				return "", err
+			}
+			selected, err := selectUniqueObject(meta, metaKeys, "meta")
+			if err != nil {
+				return "", err
+			}
+			canonical["meta"] = selected
+		default:
+			return "", fmt.Errorf("unknown unique selector %q", dimension)
 		}
 	}
-	return fmt.Sprintf("%x", h.Sum(nil))
+
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize unique fingerprint: %w", err)
+	}
+	sum := sha256.Sum256(encoded)
+	return fmt.Sprintf("%x", sum[:]), nil
+}
+
+func decodeCanonicalJSON(raw json.RawMessage, field string) (any, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%s is required for unique fingerprinting", field)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, fmt.Errorf("decode unique %s: %w", field, err)
+	}
+	return value, nil
+}
+
+func decodeCanonicalObject(raw json.RawMessage, field string) (map[string]any, error) {
+	value, err := decodeCanonicalJSON(raw, field)
+	if err != nil {
+		return nil, err
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s must be a JSON object for unique fingerprinting", field)
+	}
+	return object, nil
+}
+
+func selectUniqueArgs(value any, selectors []string) (any, error) {
+	if len(selectors) == 0 {
+		return value, nil
+	}
+	switch args := value.(type) {
+	case map[string]any:
+		return selectUniqueObject(args, selectors, "args")
+	case []any:
+		if len(args) == 1 {
+			if object, ok := args[0].(map[string]any); ok {
+				return selectUniqueObject(object, selectors, "args")
+			}
+		}
+		selected := make(map[string]any, len(selectors))
+		for _, selector := range selectors {
+			index, err := strconv.Atoi(selector)
+			if err != nil || index < 0 || index >= len(args) {
+				return nil, fmt.Errorf("unique args selector %q does not exist", selector)
+			}
+			selected[selector] = args[index]
+		}
+		return selected, nil
+	default:
+		return nil, fmt.Errorf("args must be an array or object for unique selectors")
+	}
+}
+
+func selectUniqueObject(object map[string]any, selectors []string, field string) (map[string]any, error) {
+	selected := make(map[string]any, len(selectors))
+	for _, selector := range selectors {
+		value, ok := object[selector]
+		if !ok {
+			return nil, fmt.Errorf("unique %s selector %q does not exist", field, selector)
+		}
+		selected[selector] = value
+	}
+	return selected, nil
+}
+
+func validateUniquePolicy(job *core.Job) error {
+	if job == nil || job.Unique == nil {
+		return nil
+	}
+
+	dimensions, argsKeys, metaKeys := core.UniquePolicyParts(job.Unique)
+	if err := validateUniqueDimensions(dimensions, argsKeys, metaKeys); err != nil {
+		return err
+	}
+	if err := validateUniqueConflictStatesAndPeriod(job.Unique); err != nil {
+		return err
+	}
+	if _, err := canonicalFingerprint(job); err != nil {
+		return core.NewInvalidRequestError(
+			err.Error(),
+			map[string]any{"field": "options.unique"},
+		)
+	}
+	return nil
+}
+
+func validateUniqueDimensions(dimensions, argsKeys, metaKeys []string) error {
+	seen := make(map[string]struct{}, len(dimensions))
+	for _, dimension := range dimensions {
+		switch dimension {
+		case "type", "queue", "args", "meta":
+		default:
+			return core.NewInvalidRequestError(
+				fmt.Sprintf("Unknown unique selector %q.", dimension),
+				map[string]any{"field": "options.unique.keys", "received": dimension},
+			)
+		}
+		if _, duplicate := seen[dimension]; duplicate {
+			return core.NewInvalidRequestError(
+				fmt.Sprintf("Duplicate unique selector %q.", dimension),
+				map[string]any{"field": "options.unique.keys", "received": dimension},
+			)
+		}
+		seen[dimension] = struct{}{}
+	}
+	if len(argsKeys) > 0 {
+		if _, ok := seen["args"]; !ok {
+			return core.NewInvalidRequestError(
+				"Unique args_keys require 'args' in keys.",
+				map[string]any{"field": "options.unique.args_keys"},
+			)
+		}
+	}
+	if _, ok := seen["meta"]; ok && len(metaKeys) == 0 {
+		return core.NewInvalidRequestError(
+			"Unique meta_keys must be provided when 'meta' is in keys.",
+			map[string]any{"field": "options.unique.meta_keys"},
+		)
+	}
+	if len(metaKeys) > 0 {
+		if _, ok := seen["meta"]; !ok {
+			return core.NewInvalidRequestError(
+				"Unique meta_keys require 'meta' in keys.",
+				map[string]any{"field": "options.unique.meta_keys"},
+			)
+		}
+	}
+	return nil
+}
+
+func validateUniqueConflictStatesAndPeriod(unique *core.UniquePolicy) error {
+	switch unique.OnConflict {
+	case "", "reject", "ignore", "replace", "replace_except_schedule":
+	default:
+		return core.NewInvalidRequestError(
+			fmt.Sprintf("Unknown unique conflict policy %q.", unique.OnConflict),
+			map[string]any{"field": "options.unique.on_conflict", "received": unique.OnConflict},
+		)
+	}
+
+	validStates := map[string]struct{}{
+		core.StateScheduled: {}, core.StateAvailable: {}, core.StatePending: {},
+		core.StateActive: {}, core.StateCompleted: {}, core.StateRetryable: {},
+		core.StateCancelled: {}, core.StateDiscarded: {},
+	}
+	for _, state := range unique.States {
+		if _, ok := validStates[state]; !ok {
+			return core.NewInvalidRequestError(
+				fmt.Sprintf("Unknown unique state %q.", state),
+				map[string]any{"field": "options.unique.states", "received": state},
+			)
+		}
+	}
+
+	if unique.Period != "" {
+		period, err := core.ParseISO8601Duration(unique.Period)
+		if err != nil || period <= 0 {
+			return core.NewInvalidRequestError(
+				fmt.Sprintf("Invalid unique period %q.", unique.Period),
+				map[string]any{"field": "options.unique.period", "received": unique.Period},
+			)
+		}
+	}
+	return nil
 }
 
 // regexCacheMaxSize is the maximum number of entries in the regex cache.
@@ -175,4 +374,3 @@ func workflowJobToJob(step core.WorkflowJobRequest, workflowID string, stepIdx i
 
 	return job
 }
-

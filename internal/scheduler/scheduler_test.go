@@ -14,6 +14,7 @@ type mockBackend struct {
 	promoteRetries   atomic.Int64
 	requeueStalled   atomic.Int64
 	fireCron         atomic.Int64
+	drainWorkflow    atomic.Int64
 	err              error // optional error to return
 }
 
@@ -31,6 +32,10 @@ func (m *mockBackend) RequeueStalled(ctx context.Context) error {
 }
 func (m *mockBackend) FireCronJobs(ctx context.Context) error {
 	m.fireCron.Add(1)
+	return m.err
+}
+func (m *mockBackend) DrainWorkflowEffects(ctx context.Context) error {
+	m.drainWorkflow.Add(1)
 	return m.err
 }
 

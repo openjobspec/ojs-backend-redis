@@ -482,9 +482,9 @@ func TestIntegration_PushBatch(t *testing.T) {
 	ctx := context.Background()
 
 	jobs := []*core.Job{
-		{Type: "batch.1", Args: json.RawMessage(`{}`), Queue: "batch-q"},
-		{Type: "batch.2", Args: json.RawMessage(`{}`), Queue: "batch-q"},
-		{Type: "batch.3", Args: json.RawMessage(`{}`), Queue: "batch-q"},
+		{Type: "batch.one", Args: json.RawMessage(`[]`), Queue: "batch-q"},
+		{Type: "batch.two", Args: json.RawMessage(`[]`), Queue: "batch-q"},
+		{Type: "batch.three", Args: json.RawMessage(`[]`), Queue: "batch-q"},
 	}
 
 	results, err := b.PushBatch(ctx, jobs)
@@ -734,4 +734,3 @@ func TestIntegration_ListWorkersSummaryAndPagination(t *testing.T) {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
 }
-

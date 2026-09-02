@@ -1,37 +1,7 @@
--- requeue_stalled.lua: Atomic visibility check + requeue (per job)
+-- requeue_stalled.lua: atomically recover one expired active lease.
 --
--- Detects and recovers stalled jobs whose worker has crashed or become
--- unresponsive. Checks if the job's visibility timeout has expired (the
--- deadline stored in ojs:visibility:<id>), and if so, requeues the job
--- back to available for another worker to pick up. Called by the stalled
--- job reaper goroutine scanning the active set.
---
--- State transition: active → available (only if visibility expired)
---
--- Pre-conditions:
---   - Job is in the active set for its queue
---   - Visibility key (ojs:visibility:<id>) contains deadline in Unix ms
---   - now_ms > deadline indicates the worker has stalled
---
--- Post-conditions (requeued):
---   - Job state = "available", started_at and worker_id cleared
---   - Removed from active set, visibility key deleted
---   - Added to available ZSET with priority-based score
---
--- Post-conditions (not stalled):
---   - No changes — job continues processing normally
---
--- Atomicity: Visibility check + state validation + requeue are atomic.
--- Prevents race where worker completes just as reaper tries to requeue.
---
--- ARGV[1] = jobID
--- ARGV[2] = queue
--- ARGV[3] = now_formatted
--- ARGV[4] = now_ms
--- Returns: {status}
---   status 0 = requeued successfully
---   status 1 = not stalled (visibility not expired or no visibility key)
---   status 2 = job not found or not in active state
+-- A timeout is a failed execution attempt. The job is requeued while attempts
+-- remain, or discarded/dead-lettered once max_attempts is exhausted.
 
 local job_id = ARGV[1]
 local queue = ARGV[2]
@@ -40,38 +10,124 @@ local now_ms = tonumber(ARGV[4])
 
 local prefix = "ojs:"
 local job_key = prefix .. "job:" .. job_id
-local vis_key = prefix .. "visibility:" .. job_id
+local visibility_key = prefix .. "visibility:" .. job_id
+local active_key = prefix .. "queue:" .. queue .. ":active"
+local available_key = prefix .. "queue:" .. queue .. ":available"
+local dead_key = prefix .. "dead"
+local pending_outcomes_key = prefix .. "workflows:pending-outcomes"
 
--- Check visibility timeout (stored as Unix milliseconds)
-local vis_deadline = redis.call("GET", vis_key)
-if not vis_deadline or vis_deadline == false then
-    return {1}
+local function key_type(key)
+    return redis.call("TYPE", key).ok
 end
 
-local deadline_ms = tonumber(vis_deadline)
-if now_ms <= deadline_ms then
+local visibility_type = key_type(visibility_key)
+if visibility_type == "none" then
     return {1}
 end
-
--- Verify job is still active
-local state = redis.call("HGET", job_key, "state")
-if not state or state ~= "active" then
+if visibility_type ~= "string" then
+    return redis.error_reply("visibility recovery lease key must be a string")
+end
+local job_type = key_type(job_key)
+if job_type == "none" then
     return {2}
 end
+if job_type ~= "hash" then
+    return redis.error_reply("visibility recovery job key must be a hash")
+end
+local active_type = key_type(active_key)
+if active_type ~= "none" and active_type ~= "set" then
+    return redis.error_reply("visibility recovery active key must be a set")
+end
+local available_type = key_type(available_key)
+if available_type ~= "none" and available_type ~= "zset" then
+    return redis.error_reply("visibility recovery available key must be a sorted set")
+end
+local dead_type = key_type(dead_key)
+if dead_type ~= "none" and dead_type ~= "zset" then
+    return redis.error_reply("visibility recovery dead-letter key must be a sorted set")
+end
+local outcomes_type = key_type(pending_outcomes_key)
+if outcomes_type ~= "none" and outcomes_type ~= "hash" then
+    return redis.error_reply("workflow pending-outcomes key must be a hash")
+end
+if now_ms == nil then
+    return redis.error_reply("visibility recovery now_ms must be numeric")
+end
 
--- Compute score for priority ordering
-local priority_str = redis.call("HGET", job_key, "priority")
-local priority = tonumber(priority_str) or 0
+local deadline_ms = tonumber(redis.call("GET", visibility_key))
+if deadline_ms == nil or now_ms <= deadline_ms then
+    return {1}
+end
+local state = redis.call("HGET", job_key, "state") or ""
+if state ~= "active" then
+    return {2, state}
+end
+local stored_queue = redis.call("HGET", job_key, "queue") or ""
+if stored_queue ~= queue then
+    return redis.error_reply("visibility recovery queue does not match job")
+end
+
+local attempt = tonumber(redis.call("HGET", job_key, "attempt") or "0") or 0
+local max_attempts = tonumber(redis.call("HGET", job_key, "max_attempts") or "3") or 3
+local timeout_error = {
+    code = "visibility_timeout",
+    type = "visibility_timeout",
+    message = "Job visibility timeout expired before acknowledgment.",
+    retryable = true,
+    attempt = attempt,
+    occurred_at = now_formatted,
+}
+local error_json = cjson.encode(timeout_error)
+local history = {}
+local history_json = redis.call("HGET", job_key, "error_history") or ""
+if history_json ~= "" then
+    local ok, decoded = pcall(cjson.decode, history_json)
+    if not ok or type(decoded) ~= "table" then
+        return redis.error_reply("visibility recovery error history is invalid JSON")
+    end
+    history = decoded
+end
+history[#history + 1] = timeout_error
+local new_history_json = cjson.encode(history)
+
+local retry_policy = {}
+local retry_json = redis.call("HGET", job_key, "retry") or ""
+if retry_json ~= "" then
+    local ok, decoded = pcall(cjson.decode, retry_json)
+    if not ok or type(decoded) ~= "table" then
+        return redis.error_reply("visibility recovery retry policy is invalid JSON")
+    end
+    retry_policy = decoded
+end
+local on_exhaustion = retry_policy["on_exhaustion"] or "discard"
+local exhausted = max_attempts > 0 and attempt >= max_attempts
+
+redis.call("SREM", active_key, job_id)
+redis.call("DEL", visibility_key)
+if exhausted then
+    redis.call("HSET", job_key,
+        "state", "discarded",
+        "completed_at", now_formatted,
+        "error", error_json,
+        "error_history", new_history_json)
+    if on_exhaustion == "dead_letter" then
+        redis.call("ZADD", dead_key, now_ms, job_id)
+    end
+    local workflow_id = redis.call("HGET", job_key, "workflow_id") or ""
+    if workflow_id ~= "" then
+        redis.call("HSET", pending_outcomes_key, job_id, "discarded")
+    end
+    return {0, "discarded", tostring(attempt), workflow_id}
+end
+
+local priority = tonumber(redis.call("HGET", job_key, "priority") or "0") or 0
 local score = (100 - priority) * 1e15 + now_ms
-
--- Requeue: remove from active, update state, add to available, delete visibility
-redis.call("SREM", prefix .. "queue:" .. queue .. ":active", job_id)
 redis.call("HSET", job_key,
     "state", "available",
     "started_at", "",
     "worker_id", "",
-    "enqueued_at", now_formatted)
-redis.call("ZADD", prefix .. "queue:" .. queue .. ":available", score, job_id)
-redis.call("DEL", vis_key)
-
-return {0}
+    "enqueued_at", now_formatted,
+    "error", error_json,
+    "error_history", new_history_json)
+redis.call("ZADD", available_key, score, job_id)
+return {0, "requeued", tostring(attempt), ""}

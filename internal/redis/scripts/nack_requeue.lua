@@ -37,17 +37,41 @@ local now_ms = tonumber(ARGV[3])
 local prefix = "ojs:"
 local job_key = prefix .. "job:" .. job_id
 
--- Read current state and queue
-local state = redis.call("HGET", job_key, "state")
-if not state or state == false then
-    return {1}
+local function key_type(key)
+    return redis.call("TYPE", key).ok
 end
 
+local job_type = key_type(job_key)
+if job_type == "none" then
+    return {1}
+end
+if job_type ~= "hash" then
+    return redis.error_reply("nack requeue job key must be a hash")
+end
+local state = redis.call("HGET", job_key, "state")
 if state ~= "active" then
     return {2, state}
 end
 
 local queue = redis.call("HGET", job_key, "queue")
+local active_key = prefix .. "queue:" .. queue .. ":active"
+local visibility_key = prefix .. "visibility:" .. job_id
+local available_key = prefix .. "queue:" .. queue .. ":available"
+local active_type = key_type(active_key)
+if active_type ~= "none" and active_type ~= "set" then
+    return redis.error_reply("nack requeue active key must be a set")
+end
+local visibility_type = key_type(visibility_key)
+if visibility_type ~= "none" and visibility_type ~= "string" then
+    return redis.error_reply("nack requeue visibility key must be a string")
+end
+local available_type = key_type(available_key)
+if available_type ~= "none" and available_type ~= "zset" then
+    return redis.error_reply("nack requeue available key must be a sorted set")
+end
+if now_ms == nil then
+    return redis.error_reply("nack requeue now_ms must be numeric")
+end
 local priority_str = redis.call("HGET", job_key, "priority")
 local priority = tonumber(priority_str) or 0
 local score = (100 - priority) * 1e15 + now_ms
@@ -60,10 +84,10 @@ redis.call("HSET", job_key,
     "enqueued_at", enqueued_at)
 
 -- Remove from active, delete visibility
-redis.call("SREM", prefix .. "queue:" .. queue .. ":active", job_id)
-redis.call("DEL", prefix .. "visibility:" .. job_id)
+redis.call("SREM", active_key, job_id)
+redis.call("DEL", visibility_key)
 
 -- Add to available queue
-redis.call("ZADD", prefix .. "queue:" .. queue .. ":available", score, job_id)
+redis.call("ZADD", available_key, score, job_id)
 
 return {0, queue}

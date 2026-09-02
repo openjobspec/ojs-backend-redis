@@ -54,28 +54,62 @@ local states_json = ARGV[5]
 local prefix = "ojs:"
 local unique_key = prefix .. "unique:" .. fingerprint
 
+local function key_type(key)
+    return redis.call("TYPE", key).ok
+end
+
+local unique_type = key_type(unique_key)
+if unique_type ~= "none" and unique_type ~= "string" then
+    return redis.error_reply("unique key must be a string")
+end
+if ttl_seconds == nil then
+    return redis.error_reply("unique TTL must be numeric")
+end
+
+local function set_claim()
+    if ttl_seconds > 0 then
+        redis.call("SET", unique_key, new_job_id, "EX", ttl_seconds)
+    else
+        redis.call("SET", unique_key, new_job_id)
+    end
+end
+
 -- Check for existing unique job
 local existing_id = redis.call("GET", unique_key)
 if not existing_id or existing_id == false then
     -- No existing job, set unique key and proceed
-    redis.call("SET", unique_key, new_job_id, "EX", ttl_seconds)
+    set_claim()
     return {0, "proceed"}
 end
 
 -- Check existing job's state
-local existing_state = redis.call("HGET", prefix .. "job:" .. existing_id, "state")
+local existing_job_key = prefix .. "job:" .. existing_id
+local existing_job_type = key_type(existing_job_key)
+if existing_job_type ~= "none" and existing_job_type ~= "hash" then
+    return redis.error_reply("unique predecessor job key must be a hash")
+end
+local existing_state = false
+if existing_job_type == "hash" then
+    existing_state = redis.call("HGET", existing_job_key, "state")
+end
 if not existing_state or existing_state == false then
     -- Existing job no longer exists, set unique key and proceed
-    redis.call("SET", unique_key, new_job_id, "EX", ttl_seconds)
+    set_claim()
     return {0, "proceed"}
 end
 
 -- Check if the existing job's state is relevant
 local is_relevant = false
 if states_json ~= "" then
-    -- Check if existing_state appears in the states JSON array
-    if string.find(states_json, '"' .. existing_state .. '"') then
-        is_relevant = true
+    local ok, states = pcall(cjson.decode, states_json)
+    if not ok or type(states) ~= "table" then
+        return redis.error_reply("unique states must be valid JSON")
+    end
+    for _, state in ipairs(states) do
+        if state == existing_state then
+            is_relevant = true
+            break
+        end
     end
 else
     -- Default: any non-terminal state is relevant
@@ -86,7 +120,7 @@ end
 
 if not is_relevant then
     -- Existing job is not in a relevant state, set unique key and proceed
-    redis.call("SET", unique_key, new_job_id, "EX", ttl_seconds)
+    set_claim()
     return {0, "proceed"}
 end
 
@@ -97,7 +131,7 @@ elseif conflict_policy == "ignore" then
     return {0, "ignore", existing_id}
 elseif conflict_policy == "replace" then
     -- Set the unique key to the new job ID (actual cancel stays in Go)
-    redis.call("SET", unique_key, new_job_id, "EX", ttl_seconds)
+    set_claim()
     return {0, "replace", existing_id}
 end
 
