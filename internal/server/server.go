@@ -10,16 +10,16 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	commonapi "github.com/openjobspec/ojs-go-backend-common/api"
 	"github.com/openjobspec/ojs-go-backend-common/audit"
 	"github.com/openjobspec/ojs-go-backend-common/chaos"
-	commonapi "github.com/openjobspec/ojs-go-backend-common/api"
 	"github.com/openjobspec/ojs-go-backend-common/debugger"
-	commonmw "github.com/openjobspec/ojs-go-backend-common/middleware"
 	ojsotel "github.com/openjobspec/ojs-go-backend-common/otel"
 	"github.com/openjobspec/ojs-go-backend-common/registry"
 
 	"github.com/openjobspec/ojs-backend-redis/internal/admin"
 	"github.com/openjobspec/ojs-backend-redis/internal/api"
+	"github.com/openjobspec/ojs-backend-redis/internal/auth"
 	"github.com/openjobspec/ojs-backend-redis/internal/core"
 	"github.com/openjobspec/ojs-backend-redis/internal/metrics"
 )
@@ -32,6 +32,18 @@ func NewRouter(backend core.Backend, cfg Config) http.Handler {
 // NewRouterWithRealtime creates and configures the HTTP router with all OJS routes
 // including real-time SSE and WebSocket endpoints.
 func NewRouterWithRealtime(backend core.Backend, cfg Config, publisher core.EventPublisher, subscriber core.EventSubscriber) http.Handler {
+	return NewRouterWithRealtimeAndAuth(backend, cfg, publisher, subscriber, cfg.Authenticator())
+}
+
+// NewRouterWithRealtimeAndAuth creates the HTTP router using the same
+// authenticator instance as other transports.
+func NewRouterWithRealtimeAndAuth(
+	backend core.Backend,
+	cfg Config,
+	publisher core.EventPublisher,
+	subscriber core.EventSubscriber,
+	authenticator *auth.Authenticator,
+) http.Handler {
 	r := chi.NewRouter()
 
 	// Middleware
@@ -42,17 +54,11 @@ func NewRouterWithRealtime(backend core.Backend, cfg Config, publisher core.Even
 	r.Use(api.LimitRequestBody)
 	r.Use(api.ValidateContentType)
 
-	// Authentication: OIDC JWT takes precedence over API key
 	skipPaths := []string{"/metrics", "/ojs/v1/health", "/healthz", "/readyz"}
-	if cfg.OIDCIssuer != "" {
-		r.Use(commonmw.JWTAuth(commonmw.OIDCConfig{
-			IssuerURL: cfg.OIDCIssuer,
-			Audience:  cfg.OIDCClientID,
-			SkipPaths: skipPaths,
-		}))
-	} else if cfg.APIKey != "" {
-		r.Use(api.KeyAuth(cfg.APIKey, skipPaths...))
+	if authenticator != nil {
+		r.Use(authenticator.HTTPMiddleware(skipPaths...))
 	}
+	r.Use(api.EncodeUniqueSelectors)
 
 	// Optional audit logging
 	if cfg.AuditEnabled {
