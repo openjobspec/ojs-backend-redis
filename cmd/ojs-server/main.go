@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -25,10 +26,16 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		slog.Error("fatal error", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	cfg := server.LoadConfig()
 	if err := cfg.BaseConfig.Validate(); err != nil {
-		slog.Error("configuration error", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("configuration error: %w", err)
 	}
 
 	// Initialize OpenTelemetry (opt-in via OJS_OTEL_ENABLED or OTEL_EXPORTER_OTLP_ENDPOINT)
@@ -43,8 +50,7 @@ func main() {
 		Endpoint:       otelEndpoint,
 	})
 	if err != nil {
-		slog.Error("failed to initialize OpenTelemetry", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("initialize OpenTelemetry: %w", err)
 	}
 	defer func() { _ = otelShutdown(context.Background()) }()
 
@@ -55,8 +61,7 @@ func main() {
 		MinIdleConns: cfg.RedisMinIdleConns,
 	})
 	if err != nil {
-		slog.Error("failed to connect to Redis", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("connect to Redis: %w", err)
 	}
 	defer backend.Close()
 
@@ -78,8 +83,10 @@ func main() {
 	broker := redis.NewPubSubBroker(backend.Client())
 	defer broker.Close()
 
+	authenticator := cfg.Authenticator()
+
 	// Create HTTP server with real-time support
-	router := server.NewRouterWithRealtime(backend, cfg, broker, broker)
+	router := server.NewRouterWithRealtimeAndAuth(backend, cfg, broker, broker, authenticator)
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
 		Handler:      router,
@@ -88,51 +95,62 @@ func main() {
 		IdleTimeout:  cfg.IdleTimeout,
 	}
 
+	// Async server errors are surfaced here so run() can return them and let
+	// deferred cleanup execute (rather than os.Exit-ing out of a goroutine).
+	errCh := make(chan error, 2)
+
 	// Start HTTP server
 	go func() {
 		slog.Info("OJS HTTP server listening", "port", cfg.Port)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("HTTP server error", "error", err)
-			os.Exit(1)
+			errCh <- fmt.Errorf("HTTP server: %w", err)
 		}
 	}()
 
-	// Start gRPC server
-	grpcServer := grpc.NewServer()
+	// Start gRPC server. The listener is created up front so bind failures are
+	// reported synchronously and deferred cleanup still runs.
+	grpcServer := grpc.NewServer(
+		grpc.UnaryInterceptor(ojsgrpc.UnaryAuthInterceptor(authenticator)),
+		grpc.StreamInterceptor(ojsgrpc.StreamAuthInterceptor(authenticator)),
+	)
 	ojsgrpc.Register(grpcServer, backend, ojsgrpc.WithEventSubscriber(broker))
 	healthSrv := health.NewServer()
 	healthpb.RegisterHealthServer(grpcServer, healthSrv)
 	healthSrv.SetServingStatus("ojs.v1.OJSService", healthpb.HealthCheckResponse_SERVING)
 	reflection.Register(grpcServer)
 
+	grpcLis, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", ":"+cfg.GRPCPort)
+	if err != nil {
+		return fmt.Errorf("listen for gRPC on port %s: %w", cfg.GRPCPort, err)
+	}
 	go func() {
-		lis, err := net.Listen("tcp", ":"+cfg.GRPCPort)
-		if err != nil {
-			slog.Error("failed to listen for gRPC", "port", cfg.GRPCPort, "error", err)
-			os.Exit(1)
-		}
 		slog.Info("OJS gRPC server listening", "port", cfg.GRPCPort)
-		if err := grpcServer.Serve(lis); err != nil {
-			slog.Error("gRPC server error", "error", err)
-			os.Exit(1)
+		if err := grpcServer.Serve(grpcLis); err != nil {
+			errCh <- fmt.Errorf("gRPC server: %w", err)
 		}
 	}()
 
-	// Graceful shutdown
+	// Wait for a shutdown signal or a fatal server error.
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+	var serveErr error
+	select {
+	case <-quit:
+		slog.Info("shutting down...")
+	case err := <-errCh:
+		serveErr = err
+		slog.Error("server error; shutting down", "error", err)
+	}
 
-	slog.Info("shutting down...")
-
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-	defer cancel()
-
-	grpcServer.GracefulStop()
-	if err := srv.Shutdown(ctx); err != nil {
+	coordinator := &shutdownCoordinator{
+		grpcSrv:  grpcServer,
+		httpSrv:  srv,
+		deadline: cfg.ShutdownTimeout,
+	}
+	if err := coordinator.shutdown(context.Background()); err != nil {
 		slog.Error("HTTP server shutdown error", "error", err)
 	}
 
 	slog.Info("server stopped")
+	return serveErr
 }
-
