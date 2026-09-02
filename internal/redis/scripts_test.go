@@ -42,11 +42,11 @@ func TestLuaFetch_Success(t *testing.T) {
 
 	// Execute fetch.lua
 	result, err := fetchScript.Run(ctx, b.client, nil,
-		queue,                                  // ARGV[1] queue name
-		nowFmt,                                 // ARGV[2] now_formatted
-		"worker-1",                             // ARGV[3] worker_id
-		fmt.Sprintf("%d", nowMs),               // ARGV[4] now_ms
-		"0",                                    // ARGV[5] vis_timeout_ms (request-level)
+		queue,                    // ARGV[1] queue name
+		nowFmt,                   // ARGV[2] now_formatted
+		"worker-1",               // ARGV[3] worker_id
+		fmt.Sprintf("%d", nowMs), // ARGV[4] now_ms
+		"0",                      // ARGV[5] vis_timeout_ms (request-level)
 		fmt.Sprintf("%d", DefaultVisibilityTimeoutMs), // ARGV[6] default_vis_timeout_ms
 	).Result()
 	if err != nil {
@@ -375,12 +375,12 @@ func TestLuaNackRetry_Success(t *testing.T) {
 	b.client.Set(ctx, visibilityKey(jobID), "999999999", 0)
 
 	result, err := nackRetryScript.Run(ctx, b.client, nil,
-		jobID,                                 // ARGV[1]
-		"1",                                   // ARGV[2] new_attempt
-		`{"message":"temp error"}`,            // ARGV[3] error_json
+		jobID,                                   // ARGV[1]
+		"1",                                     // ARGV[2] new_attempt
+		`{"message":"temp error"}`,              // ARGV[3] error_json
 		`[{"message":"temp error","at":"now"}]`, // ARGV[4] error_history_json
-		"5000",                                // ARGV[5] retry_delay_ms
-		fmt.Sprintf("%d", nextAttemptMs),      // ARGV[6] next_attempt_at_ms
+		"5000",                                  // ARGV[5] retry_delay_ms
+		fmt.Sprintf("%d", nextAttemptMs),        // ARGV[6] next_attempt_at_ms
 	).Result()
 	if err != nil {
 		t.Fatalf("nack_retry script: %v", err)
@@ -489,13 +489,13 @@ func TestLuaNackDiscard_Success(t *testing.T) {
 	b.client.Set(ctx, visibilityKey(jobID), "999999999", 0)
 
 	result, err := nackDiscardScript.Run(ctx, b.client, nil,
-		jobID,               // ARGV[1]
-		"1",                 // ARGV[2] new_attempt
-		`{"message":"fatal"}`, // ARGV[3] error_json
+		jobID,                              // ARGV[1]
+		"1",                                // ARGV[2] new_attempt
+		`{"message":"fatal"}`,              // ARGV[3] error_json
 		`[{"message":"fatal","at":"now"}]`, // ARGV[4] error_history_json
-		completedAt,         // ARGV[5] completed_at
-		"discard",           // ARGV[6] on_exhaustion
-		"0",                 // ARGV[7] now_ms
+		completedAt,                        // ARGV[5] completed_at
+		"discard",                          // ARGV[6] on_exhaustion
+		"0",                                // ARGV[7] now_ms
 	).Result()
 	if err != nil {
 		t.Fatalf("nack_discard script: %v", err)
@@ -853,11 +853,11 @@ func TestLuaUniqueCheck_Proceed(t *testing.T) {
 	ctx := context.Background()
 
 	result, err := uniqueCheckScript.Run(ctx, b.client, nil,
-		"fp-unique-1",  // ARGV[1] fingerprint
-		"new-job-1",    // ARGV[2] new_job_id
-		"3600",         // ARGV[3] ttl_seconds
-		"reject",       // ARGV[4] conflict_policy
-		"",             // ARGV[5] states_json
+		"fp-unique-1", // ARGV[1] fingerprint
+		"new-job-1",   // ARGV[2] new_job_id
+		"3600",        // ARGV[3] ttl_seconds
+		"reject",      // ARGV[4] conflict_policy
+		"",            // ARGV[5] states_json
 	).Result()
 	if err != nil {
 		t.Fatalf("unique_check script: %v", err)
@@ -1384,7 +1384,7 @@ func TestLuaPromote_ScheduledJobs(t *testing.T) {
 			"queue":    "promo-q",
 			"priority": fmt.Sprintf("%d", i),
 		})
-		b.client.ZAdd(ctx, sourceKey, redisclient.Z{Score: float64(nowMs-1000), Member: id})
+		b.client.ZAdd(ctx, sourceKey, redisclient.Z{Score: float64(nowMs - 1000), Member: id})
 	}
 	// Future job (not due yet)
 	b.client.HSet(ctx, jobKey("promo-future"), map[string]interface{}{
@@ -1392,7 +1392,7 @@ func TestLuaPromote_ScheduledJobs(t *testing.T) {
 		"queue":    "promo-q",
 		"priority": "0",
 	})
-	b.client.ZAdd(ctx, sourceKey, redisclient.Z{Score: float64(nowMs+60000), Member: "promo-future"})
+	b.client.ZAdd(ctx, sourceKey, redisclient.Z{Score: float64(nowMs + 60000), Member: "promo-future"})
 
 	result, err := promoteScript.Run(ctx, b.client, []string{sourceKey},
 		fmt.Sprintf("%d", nowMs), nowFmt,
@@ -1437,7 +1437,7 @@ func TestLuaPromote_OrphanEntry(t *testing.T) {
 	sourceKey := scheduledKey()
 
 	// Orphan: entry in sorted set but no job hash
-	b.client.ZAdd(ctx, sourceKey, redisclient.Z{Score: float64(nowMs-1000), Member: "orphan-1"})
+	b.client.ZAdd(ctx, sourceKey, redisclient.Z{Score: float64(nowMs - 1000), Member: "orphan-1"})
 
 	result, err := promoteScript.Run(ctx, b.client, []string{sourceKey},
 		fmt.Sprintf("%d", nowMs), time.Now().UTC().Format(time.RFC3339),
@@ -1630,16 +1630,16 @@ func TestLuaRetryDeadLetter_Success(t *testing.T) {
 
 	// Setup: discarded job in dead letter queue
 	b.client.HSet(ctx, jobKey(jobID), map[string]interface{}{
-		"state":         "discarded",
-		"queue":         queue,
-		"priority":      "3",
-		"attempt":       "5",
-		"error":         `{"message":"fatal"}`,
-		"error_history": `[{"message":"fatal"}]`,
-		"completed_at":  "2025-01-01T00:00:00Z",
+		"state":          "discarded",
+		"queue":          queue,
+		"priority":       "3",
+		"attempt":        "5",
+		"error":          `{"message":"fatal"}`,
+		"error_history":  `[{"message":"fatal"}]`,
+		"completed_at":   "2025-01-01T00:00:00Z",
 		"retry_delay_ms": "5000",
 	})
-	b.client.ZAdd(ctx, deadKey(), redisclient.Z{Score: float64(nowMs-1000), Member: jobID})
+	b.client.ZAdd(ctx, deadKey(), redisclient.Z{Score: float64(nowMs - 1000), Member: jobID})
 
 	result, err := retryDeadLetterScript.Run(ctx, b.client, nil,
 		jobID, enqueuedAt, fmt.Sprintf("%d", nowMs),
@@ -1708,4 +1708,3 @@ func TestLuaRetryDeadLetter_NotInDLQ(t *testing.T) {
 		t.Errorf("expected status 1, got %d", status)
 	}
 }
-

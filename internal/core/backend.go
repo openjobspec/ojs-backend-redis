@@ -67,9 +67,9 @@ const (
 	ErrCodeUnsupported     = common.ErrCodeUnsupported
 	ErrCodeQueuePaused     = common.ErrCodeQueuePaused
 
-	OJSVersion              = common.OJSVersion
-	OJSMediaType            = common.OJSMediaType
-	TimeFormat              = common.TimeFormat
+	OJSVersion                 = common.OJSVersion
+	OJSMediaType               = common.OJSMediaType
+	TimeFormat                 = common.TimeFormat
 	DefaultVisibilityTimeoutMs = common.DefaultVisibilityTimeoutMs
 )
 
@@ -117,15 +117,15 @@ type SchemaVersion = common.SchemaVersion
 type ValidationResult = common.ValidationResult
 
 var (
-	NewHistoryEvent           = common.NewHistoryEvent
-	SystemActor               = common.SystemActor
-	WorkerActor               = common.WorkerActor
-	ClientActor               = common.ClientActor
-	HistoryEventJobCreated    = common.HistoryEventJobCreated
-	HistoryEventStateChanged  = common.HistoryEventStateChanged
-	HistoryEventAttemptStarted = common.HistoryEventAttemptStarted
+	NewHistoryEvent              = common.NewHistoryEvent
+	SystemActor                  = common.SystemActor
+	WorkerActor                  = common.WorkerActor
+	ClientActor                  = common.ClientActor
+	HistoryEventJobCreated       = common.HistoryEventJobCreated
+	HistoryEventStateChanged     = common.HistoryEventStateChanged
+	HistoryEventAttemptStarted   = common.HistoryEventAttemptStarted
 	HistoryEventAttemptCompleted = common.HistoryEventAttemptCompleted
-	HistoryEventAttemptFailed   = common.HistoryEventAttemptFailed
-	HistoryEventCancelled       = common.HistoryEventCancelled
-	HistoryEventDiscarded       = common.HistoryEventDiscarded
+	HistoryEventAttemptFailed    = common.HistoryEventAttemptFailed
+	HistoryEventCancelled        = common.HistoryEventCancelled
+	HistoryEventDiscarded        = common.HistoryEventDiscarded
 )
