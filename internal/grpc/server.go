@@ -3,6 +3,8 @@ package grpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/openjobspec/ojs-backend-redis/internal/core"
@@ -14,6 +16,8 @@ import (
 
 	ojsv1 "github.com/openjobspec/ojs-proto/gen/go/ojs/v1"
 )
+
+const maxFetchCount = 100
 
 // Server implements the OJSService gRPC service by delegating to a core.Backend.
 type Server struct {
@@ -83,7 +87,10 @@ func (s *Server) Health(ctx context.Context, req *ojsv1.HealthRequest) (*ojsv1.H
 // --- Job RPCs ---
 
 func (s *Server) Enqueue(ctx context.Context, req *ojsv1.EnqueueRequest) (*ojsv1.EnqueueResponse, error) {
-	job := enqueueRequestToJob(req)
+	job, err := enqueueRequestToJob(req)
+	if err != nil {
+		return nil, conversionErrorToGRPC(err)
+	}
 
 	result, err := s.backend.Push(ctx, job)
 	if err != nil {
@@ -96,9 +103,17 @@ func (s *Server) Enqueue(ctx context.Context, req *ojsv1.EnqueueRequest) (*ojsv1
 }
 
 func (s *Server) EnqueueBatch(ctx context.Context, req *ojsv1.EnqueueBatchRequest) (*ojsv1.EnqueueBatchResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "enqueue batch request is required")
+	}
 	jobs := make([]*core.Job, 0, len(req.Jobs))
-	for _, j := range req.Jobs {
-		jobs = append(jobs, enqueueJobRequestToJob(j))
+	now := time.Now()
+	for index, entry := range req.Jobs {
+		job, err := enqueueJobRequestToJob(entry, req.DefaultOptions, now)
+		if err != nil {
+			return nil, conversionErrorToGRPC(fmt.Errorf("jobs[%d]: %w", index, err))
+		}
+		jobs = append(jobs, job)
 	}
 
 	results, err := s.backend.PushBatch(ctx, jobs)
@@ -112,7 +127,8 @@ func (s *Server) EnqueueBatch(ctx context.Context, req *ojsv1.EnqueueBatchReques
 	}
 
 	return &ojsv1.EnqueueBatchResponse{
-		Jobs: protoJobs,
+		Jobs:  protoJobs,
+		Count: clampInt32(len(protoJobs)),
 	}, nil
 }
 
@@ -141,14 +157,20 @@ func (s *Server) CancelJob(ctx context.Context, req *ojsv1.CancelJobRequest) (*o
 // --- Worker RPCs ---
 
 func (s *Server) Fetch(ctx context.Context, req *ojsv1.FetchRequest) (*ojsv1.FetchResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "fetch request is required")
+	}
+	if len(req.Queues) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "at least one queue is required")
+	}
 	count := int(req.Count)
 	if count <= 0 {
 		count = 1
+	} else if count > maxFetchCount {
+		count = maxFetchCount
 	}
 
-	visibilityMs := core.DefaultVisibilityTimeoutMs
-
-	jobs, err := s.backend.Fetch(ctx, req.Queues, count, req.WorkerId, visibilityMs)
+	jobs, err := s.backend.Fetch(ctx, req.Queues, count, req.WorkerId, 0)
 	if err != nil {
 		return nil, coreErrorToGRPC(err)
 	}
@@ -195,22 +217,67 @@ func (s *Server) Nack(ctx context.Context, req *ojsv1.NackRequest) (*ojsv1.NackR
 	}
 
 	return &ojsv1.NackResponse{
-		State: stateToProto[nackResp.State],
+		State:         stateToProto[nackResp.State],
+		NextAttemptAt: parseRFC3339(nackResp.NextAttemptAt),
 	}, nil
 }
 
 func (s *Server) Heartbeat(ctx context.Context, req *ojsv1.HeartbeatRequest) (*ojsv1.HeartbeatResponse, error) {
-	visibilityMs := core.DefaultVisibilityTimeoutMs
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "heartbeat request is required")
+	}
+	if req.Id == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	if req.CurrentState == ojsv1.WorkerState_WORKER_STATE_UNSPECIFIED {
+		return nil, status.Error(codes.InvalidArgument, "current_state is required")
+	}
+	if _, ok := ojsv1.WorkerState_name[int32(req.CurrentState)]; !ok {
+		return nil, status.Error(codes.InvalidArgument, "invalid current_state")
+	}
 
-	hbResp, err := s.backend.Heartbeat(ctx, req.WorkerId, nil, visibilityMs)
+	extendByMs := 0
+	if req.ExtendBy != nil {
+		if err := req.ExtendBy.CheckValid(); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid extend_by: %v", err)
+		}
+		duration := req.ExtendBy.AsDuration()
+		if duration <= 0 {
+			return nil, status.Error(codes.InvalidArgument, "extend_by must be positive")
+		}
+		extendByMs = int(duration.Milliseconds())
+		if extendByMs <= 0 {
+			return nil, status.Error(codes.InvalidArgument, "extend_by must be at least one millisecond")
+		}
+	}
+
+	// An id equal to worker_id is a worker-level heartbeat. Any other id is a
+	// per-job lease heartbeat and must preserve the job/worker mapping.
+	if req.WorkerId != "" && req.Id == req.WorkerId {
+		hbResp, err := s.backend.Heartbeat(ctx, req.WorkerId, nil, extendByMs)
+		if err != nil {
+			return nil, coreErrorToGRPC(err)
+		}
+		return &ojsv1.HeartbeatResponse{
+			DirectedState: directiveToWorkerState(hbResp.Directive),
+		}, nil
+	}
+	if req.WorkerId == "" {
+		return nil, status.Error(codes.InvalidArgument, "worker_id is required for a job heartbeat")
+	}
+
+	heartbeater, ok := s.backend.(core.JobLeaseHeartbeater)
+	if !ok {
+		return nil, status.Error(codes.Unimplemented, "backend does not support per-job heartbeats")
+	}
+	lease, err := heartbeater.HeartbeatJob(ctx, req.Id, req.WorkerId, extendByMs)
 	if err != nil {
 		return nil, coreErrorToGRPC(err)
 	}
-
-	resp := &ojsv1.HeartbeatResponse{
-		DirectedState: directiveToWorkerState(hbResp.Directive),
-	}
-	return resp, nil
+	return &ojsv1.HeartbeatResponse{
+		DirectedState: ojsv1.WorkerState_WORKER_STATE_RUNNING,
+		NewDeadline:   parseRFC3339(lease.Deadline),
+	}, nil
 }
 
 // --- Queue RPCs ---
@@ -311,9 +378,9 @@ func (s *Server) DeleteDeadLetter(ctx context.Context, req *ojsv1.DeleteDeadLett
 
 func (s *Server) RegisterCron(ctx context.Context, req *ojsv1.RegisterCronRequest) (*ojsv1.RegisterCronResponse, error) {
 	argsJSON, err := json.Marshal(valuesToInterface(req.Args))
-if err != nil {
-return nil, status.Errorf(codes.InvalidArgument, "failed to marshal cron args: %v", err)
-}
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "failed to marshal cron args: %v", err)
+	}
 
 	cronJob := &core.CronJob{
 		Name:       req.Name,
@@ -420,52 +487,6 @@ func (s *Server) CancelWorkflow(ctx context.Context, req *ojsv1.CancelWorkflowRe
 	}, nil
 }
 
-// --- Streaming RPCs ---
-
-func (s *Server) StreamJobs(req *ojsv1.StreamJobsRequest, stream ojsv1.OJSService_StreamJobsServer) error {
-	if len(req.Queues) == 0 {
-		return status.Errorf(codes.InvalidArgument, "at least one queue is required")
-	}
-	workerID := req.WorkerId
-	if workerID == "" {
-		return status.Errorf(codes.InvalidArgument, "worker_id is required")
-	}
-
-	maxConcurrent := int(req.MaxConcurrent)
-	if maxConcurrent <= 0 {
-		maxConcurrent = 1
-	}
-
-	ctx := stream.Context()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	active := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			if active >= maxConcurrent {
-				continue
-			}
-
-			count := maxConcurrent - active
-			jobs, err := s.backend.Fetch(ctx, req.Queues, count, workerID, core.DefaultVisibilityTimeoutMs)
-			if err != nil {
-				continue
-			}
-
-			for _, j := range jobs {
-				if err := stream.Send(jobToProto(j)); err != nil {
-					return err
-				}
-				active++
-			}
-		}
-	}
-}
-
 func (s *Server) StreamEvents(req *ojsv1.StreamEventsRequest, stream ojsv1.OJSService_StreamEventsServer) error {
 	if s.subscriber == nil {
 		return status.Errorf(codes.Unavailable, "event streaming is not configured")
@@ -473,32 +494,14 @@ func (s *Server) StreamEvents(req *ojsv1.StreamEventsRequest, stream ojsv1.OJSSe
 
 	ctx := stream.Context()
 
-	var (
-		ch    <-chan *core.JobEvent
-		unsub func()
-		err   error
-	)
-
-	if req.JobId != "" {
-		ch, unsub, err = s.subscriber.SubscribeJob(req.JobId)
-	} else if len(req.Queues) == 1 {
-		ch, unsub, err = s.subscriber.SubscribeQueue(req.Queues[0])
-	} else {
-		ch, unsub, err = s.subscriber.SubscribeAll()
-	}
+	ch, unsub, err := s.subscribeForStream(req)
 	if err != nil {
 		return status.Errorf(codes.Internal, "failed to subscribe: %v", err)
 	}
 	defer unsub()
 
-	queueFilter := make(map[string]bool, len(req.Queues))
-	for _, q := range req.Queues {
-		queueFilter[q] = true
-	}
-	typeFilter := make(map[string]bool, len(req.EventTypes))
-	for _, t := range req.EventTypes {
-		typeFilter[t] = true
-	}
+	queueFilter := toStringSet(req.Queues)
+	typeFilter := toStringSet(req.EventTypes)
 
 	keepalive := time.NewTicker(30 * time.Second)
 	defer keepalive.Stop()
@@ -511,15 +514,10 @@ func (s *Server) StreamEvents(req *ojsv1.StreamEventsRequest, stream ojsv1.OJSSe
 			if !ok {
 				return nil
 			}
-			if len(queueFilter) > 0 && !queueFilter[event.Queue] {
+			if !streamEventMatches(event, queueFilter, typeFilter) {
 				continue
 			}
-			if len(typeFilter) > 0 && !typeFilter[event.EventType] {
-				continue
-			}
-
-			protoEvent := jobEventToProto(event)
-			if err := stream.Send(protoEvent); err != nil {
+			if err := stream.Send(jobEventToProto(event)); err != nil {
 				return err
 			}
 		case <-keepalive.C:
@@ -533,6 +531,40 @@ func (s *Server) StreamEvents(req *ojsv1.StreamEventsRequest, stream ojsv1.OJSSe
 			}
 		}
 	}
+}
+
+// subscribeForStream selects the event source for a StreamEvents request:
+// a single job, a single queue, or all events.
+func (s *Server) subscribeForStream(req *ojsv1.StreamEventsRequest) (<-chan *core.JobEvent, func(), error) {
+	switch {
+	case req.JobId != "":
+		return s.subscriber.SubscribeJob(req.JobId)
+	case len(req.Queues) == 1:
+		return s.subscriber.SubscribeQueue(req.Queues[0])
+	default:
+		return s.subscriber.SubscribeAll()
+	}
+}
+
+// streamEventMatches reports whether an event passes the optional queue and
+// event-type filters (an empty filter matches everything).
+func streamEventMatches(event *core.JobEvent, queueFilter, typeFilter map[string]bool) bool {
+	if len(queueFilter) > 0 && !queueFilter[event.Queue] {
+		return false
+	}
+	if len(typeFilter) > 0 && !typeFilter[event.EventType] {
+		return false
+	}
+	return true
+}
+
+// toStringSet builds a lookup set from a slice of strings.
+func toStringSet(items []string) map[string]bool {
+	set := make(map[string]bool, len(items))
+	for _, item := range items {
+		set[item] = true
+	}
+	return set
 }
 
 func jobEventToProto(e *core.JobEvent) *ojsv1.Event {
@@ -581,6 +613,23 @@ func coreErrorToGRPC(err error) error {
 	if err == nil {
 		return nil
 	}
+	var ojsErr *core.OJSError
+	if errors.As(err, &ojsErr) {
+		switch ojsErr.Code {
+		case core.ErrCodeNotFound:
+			return status.Error(codes.NotFound, ojsErr.Message)
+		case core.ErrCodeDuplicate:
+			return status.Error(codes.AlreadyExists, ojsErr.Message)
+		case core.ErrCodeConflict, core.ErrCodeQueuePaused:
+			return status.Error(codes.FailedPrecondition, ojsErr.Message)
+		case core.ErrCodeInvalidRequest, core.ErrCodeValidationError:
+			return status.Error(codes.InvalidArgument, ojsErr.Message)
+		case core.ErrCodeUnsupported:
+			return status.Error(codes.Unimplemented, ojsErr.Message)
+		default:
+			return status.Error(codes.Internal, ojsErr.Message)
+		}
+	}
 	msg := err.Error()
 
 	switch {
@@ -595,6 +644,20 @@ func coreErrorToGRPC(err error) error {
 	default:
 		return status.Errorf(codes.Internal, "%s", msg)
 	}
+}
+
+func conversionErrorToGRPC(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ojsErr *core.OJSError
+	if errors.As(err, &ojsErr) {
+		return coreErrorToGRPC(err)
+	}
+	if converted, ok := status.FromError(err); ok && converted.Code() != codes.Unknown {
+		return converted.Err()
+	}
+	return status.Error(codes.InvalidArgument, err.Error())
 }
 
 func isNotFound(msg string) bool {
@@ -644,8 +707,6 @@ func parseRFC3339(s string) *timestamppb.Timestamp {
 	}
 	return timestamppb.New(t)
 }
-
-func intPtr(v int) *int { return &v }
 
 // directiveToWorkerState maps a backend heartbeat directive string to the
 // protobuf WorkerState enum.
