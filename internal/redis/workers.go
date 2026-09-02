@@ -3,6 +3,8 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/openjobspec/ojs-backend-redis/internal/core"
@@ -14,21 +16,21 @@ func (b *RedisBackend) Heartbeat(ctx context.Context, workerID string, activeJob
 	extended := make([]string, 0)
 
 	// Register worker
-	b.client.SAdd(ctx, workersKey(), workerID)
-	b.client.HSet(ctx, workerKey(workerID), map[string]any{
+	pipe := b.client.Pipeline()
+	pipe.SAdd(ctx, workersKey(), workerID)
+	pipe.HSet(ctx, workerKey(workerID), map[string]any{
 		"last_heartbeat": core.FormatTime(now),
 		"active_jobs":    len(activeJobs),
 	})
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("register worker heartbeat: %w", err)
+	}
 
 	// Extend visibility for active jobs
 	for _, jobID := range activeJobs {
-		state, err := b.client.HGet(ctx, jobKey(jobID), "state").Result()
-		if err != nil || state != core.StateActive {
+		if _, err := b.HeartbeatJob(ctx, jobID, workerID, visibilityTimeoutMs); err != nil {
 			continue
 		}
-
-		timeout := time.Duration(visibilityTimeoutMs) * time.Millisecond
-		b.client.Set(ctx, visibilityKey(jobID), now.Add(timeout).UnixMilli(), 0)
 		extended = append(extended, jobID)
 	}
 
@@ -64,6 +66,50 @@ func (b *RedisBackend) Heartbeat(ctx context.Context, workerID string, activeJob
 		Directive:    directive,
 		JobsExtended: extended,
 		ServerTime:   core.FormatTime(now),
+	}, nil
+}
+
+// HeartbeatJob extends one active job lease and returns the exact new deadline.
+func (b *RedisBackend) HeartbeatJob(
+	ctx context.Context,
+	jobID, workerID string,
+	extendByMs int,
+) (*core.JobLeaseHeartbeat, error) {
+	now := time.Now()
+	result, err := heartbeatScript.Run(ctx, b.client, nil,
+		jobID,
+		workerID,
+		strconv.Itoa(extendByMs),
+		strconv.Itoa(core.DefaultVisibilityTimeoutMs),
+		strconv.FormatInt(now.UnixMilli(), 10),
+	).Result()
+	if err != nil {
+		return nil, fmt.Errorf("heartbeat job: %w", err)
+	}
+	statusCode, data := parseLuaResult(result)
+	switch statusCode {
+	case luaStatusNotFound:
+		return nil, core.NewNotFoundError("Job", jobID)
+	case luaStatusConflict:
+		current := ""
+		if len(data) > 0 {
+			current, _ = data[0].(string)
+		}
+		return nil, core.NewConflictError(
+			"Cannot extend a job lease not owned by this active worker.",
+			map[string]any{"job_id": jobID, "worker_id": workerID, "current": current},
+		)
+	}
+	if statusCode != luaStatusOK || len(data) == 0 {
+		return nil, fmt.Errorf("heartbeat job: unexpected script result %v", result)
+	}
+	deadlineRaw, _ := data[0].(string)
+	deadlineMs, err := strconv.ParseInt(deadlineRaw, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("heartbeat job deadline: %w", err)
+	}
+	return &core.JobLeaseHeartbeat{
+		Deadline: core.FormatTime(time.UnixMilli(deadlineMs)),
 	}, nil
 }
 

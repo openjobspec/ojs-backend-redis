@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/openjobspec/ojs-backend-redis/internal/core"
 )
 
@@ -16,7 +18,12 @@ func (b *RedisBackend) ListDeadLetter(ctx context.Context, limit, offset int) ([
 		return nil, 0, err
 	}
 
-	ids, err := b.client.ZRevRange(ctx, deadKey(), int64(offset), int64(offset+limit-1)).Result()
+	ids, err := b.client.ZRangeArgs(ctx, redis.ZRangeArgs{
+		Key:   deadKey(),
+		Start: int64(offset),
+		Stop:  int64(offset + limit - 1),
+		Rev:   true,
+	}).Result()
 	if err != nil {
 		return nil, 0, err
 	}

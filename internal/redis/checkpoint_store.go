@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/openjobspec/ojs-backend-redis/internal/core"
@@ -58,7 +59,7 @@ func (b *RedisBackend) GetCheckpoint(ctx context.Context, jobID string) (*core.C
 
 	sequence := 0
 	if seqStr, ok := data["sequence"]; ok {
-		fmt.Sscanf(seqStr, "%d", &sequence)
+		sequence, _ = strconv.Atoi(seqStr)
 	}
 
 	createdAt := time.Time{}
