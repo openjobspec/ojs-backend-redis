@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -61,8 +60,7 @@ func (h *HistoryHandler) GetJobHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(page)
+	httputil.WriteJSON(w, http.StatusOK, page)
 }
 
 // GetJobLineage returns the parent-child relationship tree for a job.
@@ -83,8 +81,7 @@ func (h *HistoryHandler) GetJobLineage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(lineage)
+	httputil.WriteJSON(w, http.StatusOK, lineage)
 }
 
 // DeleteJobHistory purges all history for a specific job (GDPR).
@@ -104,6 +101,5 @@ func (h *HistoryHandler) DeleteJobHistory(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"deleted": true, "job_id": jobID})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "job_id": jobID})
 }

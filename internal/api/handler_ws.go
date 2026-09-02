@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,10 @@ const (
 	wsPingInterval = 30 * time.Second
 	wsPongTimeout  = 10 * time.Second
 	wsWriteTimeout = 5 * time.Second
+
+	// wsMaxSubscriptionsPerConnection bounds goroutines, fan-out buffers, and
+	// backend subscription references owned by one WebSocket client.
+	wsMaxSubscriptionsPerConnection = 64
 )
 
 // WSHandler handles WebSocket connections for real-time job updates.
@@ -57,6 +63,29 @@ type wsSubscription struct {
 	cancel  func()
 }
 
+type wsConnection struct {
+	mu      sync.Mutex
+	writeMu sync.Mutex
+	subs    map[string]*wsSubscription
+}
+
+func newWSConnection() *wsConnection {
+	return &wsConnection{subs: make(map[string]*wsSubscription)}
+}
+
+func (c *wsConnection) close() {
+	c.mu.Lock()
+	subscriptions := make([]*wsSubscription, 0, len(c.subs))
+	for channel, subscription := range c.subs {
+		delete(c.subs, channel)
+		subscriptions = append(subscriptions, subscription)
+	}
+	c.mu.Unlock()
+	for _, subscription := range subscriptions {
+		subscription.cancel()
+	}
+}
+
 // Handle handles GET /ojs/v1/ws
 func (h *WSHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -70,9 +99,8 @@ func (h *WSHandler) Handle(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-
-	subs := &sync.Map{}
-	var mu sync.Mutex
+	state := newWSConnection()
+	defer state.close()
 
 	// Start ping loop
 	go h.pingLoop(ctx, conn)
@@ -83,19 +111,12 @@ func (h *WSHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			if websocket.CloseStatus(err) != -1 {
 				slog.Debug("websocket closed", "status", websocket.CloseStatus(err))
 			}
-			// Clean up all subscriptions
-			subs.Range(func(key, value any) bool {
-				if sub, ok := value.(*wsSubscription); ok {
-					sub.cancel()
-				}
-				return true
-			})
 			return
 		}
 
 		var msg wsMessage
 		if err := json.Unmarshal(msgBytes, &msg); err != nil {
-			h.writeJSON(ctx, conn, wsResponse{
+			h.writeJSON(ctx, conn, state, wsResponse{
 				Type:    "error",
 				Code:    "invalid_request",
 				Message: "Invalid JSON message.",
@@ -103,141 +124,231 @@ func (h *WSHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		mu.Lock()
 		switch msg.Action {
 		case "subscribe":
-			h.handleSubscribe(ctx, conn, subs, msg.Channel)
+			h.handleSubscribe(ctx, conn, state, msg.Channel)
 		case "unsubscribe":
-			h.handleUnsubscribe(ctx, conn, subs, msg.Channel)
+			h.handleUnsubscribe(ctx, conn, state, msg.Channel)
 		default:
-			h.writeJSON(ctx, conn, wsResponse{
+			h.writeJSON(ctx, conn, state, wsResponse{
 				Type:    "error",
 				Code:    "invalid_request",
 				Message: "Unknown action. Use 'subscribe' or 'unsubscribe'.",
 			})
 		}
-		mu.Unlock()
 	}
 }
 
-func (h *WSHandler) handleSubscribe(ctx context.Context, conn *websocket.Conn, subs *sync.Map, channel string) {
-	// Check if already subscribed
-	if _, exists := subs.Load(channel); exists {
-		h.writeJSON(ctx, conn, wsResponse{
-			Type:    "subscribed",
-			Channel: channel,
-		})
+func (h *WSHandler) handleSubscribe(
+	ctx context.Context,
+	conn *websocket.Conn,
+	state *wsConnection,
+	channel string,
+) {
+	if response := subscriptionAdmission(state, channel); response != nil {
+		h.writeJSON(ctx, conn, state, *response)
 		return
 	}
 
-	var (
-		ch    <-chan *core.JobEvent
-		unsub func()
-		err   error
-	)
-
-	switch {
-	case strings.HasPrefix(channel, "job:"):
-		jobID := strings.TrimPrefix(channel, "job:")
-		if _, infoErr := h.backend.Info(ctx, jobID); infoErr != nil {
-			h.writeJSON(ctx, conn, wsResponse{
-				Type:    "error",
-				Code:    "not_found",
-				Message: "Job not found.",
-			})
-			return
-		}
-		ch, unsub, err = h.subscriber.SubscribeJob(jobID)
-	case strings.HasPrefix(channel, "queue:"):
-		queueName := strings.TrimPrefix(channel, "queue:")
-		if _, statsErr := h.backend.QueueStats(ctx, queueName); statsErr != nil {
-			h.writeJSON(ctx, conn, wsResponse{
-				Type:    "error",
-				Code:    "not_found",
-				Message: "Queue not found.",
-			})
-			return
-		}
-		ch, unsub, err = h.subscriber.SubscribeQueue(queueName)
-	case channel == "all":
-		ch, unsub, err = h.subscriber.SubscribeAll()
-	default:
-		h.writeJSON(ctx, conn, wsResponse{
-			Type:    "error",
-			Code:    "invalid_request",
-			Message: "Invalid channel. Use 'job:{id}', 'queue:{name}', or 'all'.",
-		})
+	events, unsubscribe, failure := h.openSubscription(ctx, channel)
+	if failure != nil {
+		h.writeJSON(ctx, conn, state, *failure)
 		return
 	}
 
-	if err != nil {
-		h.writeJSON(ctx, conn, wsResponse{
-			Type:    "error",
-			Code:    "internal_error",
-			Message: "Failed to subscribe.",
-		})
-		return
-	}
-
-	subs.Store(channel, &wsSubscription{
+	subscription := &wsSubscription{
 		channel: channel,
-		cancel:  unsub,
-	})
+		cancel:  onceFunc(unsubscribe),
+	}
+	state.mu.Lock()
+	if _, exists := state.subs[channel]; exists || len(state.subs) >= wsMaxSubscriptionsPerConnection {
+		state.mu.Unlock()
+		unsubscribe()
+		return
+	}
+	state.subs[channel] = subscription
+	state.mu.Unlock()
 
-	h.writeJSON(ctx, conn, wsResponse{
+	h.writeJSON(ctx, conn, state, wsResponse{
 		Type:    "subscribed",
 		Channel: channel,
 	})
-
-	// Forward events to websocket
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case event, ok := <-ch:
-				if !ok {
-					return
-				}
-				data, err := json.Marshal(event)
-				if err != nil {
-					slog.Warn("failed to marshal WebSocket event", "error", err)
-					continue
-				}
-				id := h.eventID.Add(1)
-				h.writeJSON(ctx, conn, wsResponse{
-					Type:      "event",
-					Channel:   channel,
-					Event:     event.EventType,
-					Data:      data,
-					ID:        formatEventID(id),
-					Timestamp: event.Timestamp,
-				})
-			}
-		}
-	}()
+	go h.forwardSubscription(ctx, conn, state, subscription, events)
 }
 
-func (h *WSHandler) handleUnsubscribe(ctx context.Context, conn *websocket.Conn, subs *sync.Map, channel string) {
-	if val, ok := subs.LoadAndDelete(channel); ok {
-		if sub, ok := val.(*wsSubscription); ok {
-			sub.cancel()
+func subscriptionAdmission(state *wsConnection, channel string) *wsResponse {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if _, exists := state.subs[channel]; exists {
+		return &wsResponse{Type: "subscribed", Channel: channel}
+	}
+	if len(state.subs) >= wsMaxSubscriptionsPerConnection {
+		return &wsResponse{
+			Type: "error", Code: "resource_exhausted",
+			Message: "WebSocket subscription limit reached.",
 		}
 	}
+	return nil
+}
 
-	h.writeJSON(ctx, conn, wsResponse{
+func (h *WSHandler) openSubscription(
+	ctx context.Context,
+	channel string,
+) (<-chan *core.JobEvent, func(), *wsResponse) {
+	var (
+		events      <-chan *core.JobEvent
+		unsubscribe func()
+		err         error
+	)
+	switch {
+	case strings.HasPrefix(channel, "job:"):
+		events, unsubscribe, err = h.openJobSubscription(ctx, strings.TrimPrefix(channel, "job:"))
+	case strings.HasPrefix(channel, "queue:"):
+		events, unsubscribe, err = h.openQueueSubscription(ctx, strings.TrimPrefix(channel, "queue:"))
+	case channel == "all":
+		events, unsubscribe, err = h.subscriber.SubscribeAll()
+	default:
+		return nil, nil, &wsResponse{
+			Type: "error", Code: "invalid_request",
+			Message: "Invalid channel. Use 'job:{id}', 'queue:{name}', or 'all'.",
+		}
+	}
+	if err != nil {
+		return nil, nil, subscriptionFailure(err)
+	}
+	return events, unsubscribe, nil
+}
+
+func subscriptionFailure(err error) *wsResponse {
+	var ojsErr *core.OJSError
+	if errors.As(err, &ojsErr) {
+		switch ojsErr.Code {
+		case core.ErrCodeNotFound:
+			return &wsResponse{Type: "error", Code: "not_found", Message: ojsErr.Message}
+		case core.ErrCodeInvalidRequest:
+			return &wsResponse{Type: "error", Code: "invalid_request", Message: ojsErr.Message}
+		}
+	}
+	return &wsResponse{Type: "error", Code: "internal_error", Message: "Failed to subscribe."}
+}
+
+func (h *WSHandler) openJobSubscription(
+	ctx context.Context,
+	jobID string,
+) (<-chan *core.JobEvent, func(), error) {
+	if jobID == "" {
+		return nil, nil, core.NewInvalidRequestError("Job channel requires an ID.", nil)
+	}
+	if _, err := h.backend.Info(ctx, jobID); err != nil {
+		return nil, nil, err
+	}
+	return h.subscriber.SubscribeJob(jobID)
+}
+
+func (h *WSHandler) openQueueSubscription(
+	ctx context.Context,
+	queue string,
+) (<-chan *core.JobEvent, func(), error) {
+	if queue == "" || !h.queueExists(ctx, queue) {
+		return nil, nil, core.NewNotFoundError("Queue", queue)
+	}
+	return h.subscriber.SubscribeQueue(queue)
+}
+
+func (h *WSHandler) forwardSubscription(
+	ctx context.Context,
+	conn *websocket.Conn,
+	state *wsConnection,
+	subscription *wsSubscription,
+	events <-chan *core.JobEvent,
+) {
+	defer func() {
+		state.mu.Lock()
+		if state.subs[subscription.channel] == subscription {
+			delete(state.subs, subscription.channel)
+		}
+		state.mu.Unlock()
+		subscription.cancel()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-events:
+			if !ok {
+				return
+			}
+			data, err := json.Marshal(event)
+			if err != nil {
+				slog.Warn("failed to marshal WebSocket event", "error", err)
+				continue
+			}
+			id := h.eventID.Add(1)
+			h.writeJSON(ctx, conn, state, wsResponse{
+				Type: "event", Channel: subscription.channel,
+				Event: event.EventType, Data: data, ID: formatEventID(id), Timestamp: event.Timestamp,
+			})
+		}
+	}
+}
+
+func onceFunc(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(fn)
+	}
+}
+
+func (h *WSHandler) handleUnsubscribe(
+	ctx context.Context,
+	conn *websocket.Conn,
+	state *wsConnection,
+	channel string,
+) {
+	state.mu.Lock()
+	subscription := state.subs[channel]
+	delete(state.subs, channel)
+	state.mu.Unlock()
+	if subscription != nil {
+		subscription.cancel()
+	}
+
+	h.writeJSON(ctx, conn, state, wsResponse{
 		Type:    "unsubscribed",
 		Channel: channel,
 	})
 }
 
-func (h *WSHandler) writeJSON(ctx context.Context, conn *websocket.Conn, msg wsResponse) {
+func (h *WSHandler) queueExists(ctx context.Context, queue string) bool {
+	queues, err := h.backend.ListQueues(ctx)
+	if err != nil {
+		return false
+	}
+	for _, registered := range queues {
+		if registered.Name == queue {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *WSHandler) writeJSON(
+	ctx context.Context,
+	conn *websocket.Conn,
+	state *wsConnection,
+	msg wsResponse,
+) {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, wsWriteTimeout)
 	defer cancel()
+	state.writeMu.Lock()
+	defer state.writeMu.Unlock()
 	if err := conn.Write(writeCtx, websocket.MessageText, data); err != nil {
 		slog.Debug("websocket write failed", "error", err)
 	}
@@ -263,24 +374,5 @@ func (h *WSHandler) pingLoop(ctx context.Context, conn *websocket.Conn) {
 }
 
 func formatEventID(id uint64) string {
-	return "evt_" + formatUint(id)
+	return "evt_" + strconv.FormatUint(id, 10)
 }
-
-func formatUint(n uint64) string {
-	// Simple zero-padded 4-digit format
-	s := ""
-	for i := 3; i >= 0; i-- {
-		digit := (n / pow10(uint64(i))) % 10
-		s += string(rune('0' + digit))
-	}
-	return s
-}
-
-func pow10(n uint64) uint64 {
-	result := uint64(1)
-	for i := uint64(0); i < n; i++ {
-		result *= 10
-	}
-	return result
-}
-
