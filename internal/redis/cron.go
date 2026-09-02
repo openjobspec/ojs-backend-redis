@@ -18,6 +18,24 @@ func newCronParser() cron.Parser {
 	return cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 }
 
+// parseCronScheduleTZ parses a cron expression, honoring an optional timezone.
+// The timezone is applied via robfig/cron's CRON_TZ= prefix; if the prefixed
+// form fails to parse (e.g. for @descriptor expressions) it falls back to the
+// bare expression. Both registration and next-run recomputation route through
+// this helper so a cron's timezone is applied consistently across every fire.
+func parseCronScheduleTZ(parser cron.Parser, expr, timezone string) (cron.Schedule, error) {
+	if timezone != "" {
+		loc, err := time.LoadLocation(timezone)
+		if err != nil {
+			return nil, err
+		}
+		if schedule, perr := parser.Parse("CRON_TZ=" + loc.String() + " " + expr); perr == nil {
+			return schedule, nil
+		}
+	}
+	return parser.Parse(expr)
+}
+
 // RegisterCron registers a cron job.
 func (b *RedisBackend) RegisterCron(ctx context.Context, cronJob *core.CronJob) (*core.CronJob, error) {
 	// Use Expression field (or fall back to Schedule)
@@ -28,28 +46,17 @@ func (b *RedisBackend) RegisterCron(ctx context.Context, cronJob *core.CronJob) 
 
 	parser := newCronParser()
 
-	var schedule cron.Schedule
-	var err error
-
+	// Validate the timezone up front so callers get a precise error message.
 	if cronJob.Timezone != "" {
-		// Parse with timezone
-		loc, locErr := time.LoadLocation(cronJob.Timezone)
-		if locErr != nil {
+		if _, locErr := time.LoadLocation(cronJob.Timezone); locErr != nil {
 			return nil, core.NewInvalidRequestError(
 				fmt.Sprintf("Invalid timezone: %s", cronJob.Timezone),
 				map[string]any{"timezone": cronJob.Timezone},
 			)
 		}
-		// Wrap expression with timezone prefix
-		schedule, err = parser.Parse("CRON_TZ=" + loc.String() + " " + expr)
-		if err != nil {
-			// Try without CRON_TZ prefix for special expressions like @daily
-			schedule, err = parser.Parse(expr)
-		}
-	} else {
-		schedule, err = parser.Parse(expr)
 	}
 
+	schedule, err := parseCronScheduleTZ(parser, expr, cronJob.Timezone)
 	if err != nil {
 		return nil, core.NewInvalidRequestError(
 			fmt.Sprintf("Invalid cron expression: %s", expr),
@@ -140,87 +147,90 @@ func (b *RedisBackend) FireCronJobs(ctx context.Context) error {
 	parser := newCronParser()
 
 	for _, name := range names {
-		data, err := b.client.Get(ctx, cronKey(name)).Result()
-		if err != nil {
-			continue
-		}
-
-		var cronJob core.CronJob
-		if err := json.Unmarshal([]byte(data), &cronJob); err != nil {
-			continue
-		}
-
-		if cronJob.NextRunAt == "" {
-			continue
-		}
-
-		nextRun, err := time.Parse(core.TimeFormat, cronJob.NextRunAt)
-		if err != nil {
-			continue
-		}
-
-		if now.Before(nextRun) {
-			continue
-		}
-
-		// Leader election with SET NX
-		lockKey := fmt.Sprintf("ojs:cron_lock:%s:%d", name, nextRun.Unix())
-		acquired, err := b.client.SetNX(ctx, lockKey, "1", CronLockTTL).Result()
-		if err != nil || !acquired {
-			continue
-		}
-
-		// Extract job details from template
-		var jobType string
-		var args json.RawMessage
-		var queue string
-		var meta json.RawMessage
-		if cronJob.JobTemplate != nil {
-			jobType = cronJob.JobTemplate.Type
-			args = cronJob.JobTemplate.Args
-			if cronJob.JobTemplate.Options != nil {
-				queue = cronJob.JobTemplate.Options.Queue
-			}
-		}
-		if queue == "" {
-			queue = "default"
-		}
-
-		// Check overlap policy
-		if cronJob.OverlapPolicy == "skip" {
-			if b.shouldSkipCronFiring(ctx, name) {
-				b.updateCronNextRun(ctx, name, &cronJob, parser, now)
-				continue
-			}
-		}
-
-		// Fire the cron job
-		cronVisTimeout := CronVisibilityTimeoutMs
-		job := &core.Job{
-			Type:                jobType,
-			Args:                args,
-			Queue:               queue,
-			Meta:                meta,
-			VisibilityTimeoutMs: &cronVisTimeout,
-		}
-
-		created, pushErr := b.Push(ctx, job)
-		if pushErr != nil {
-			slog.Error("cron: error firing job", "name", name, "error", pushErr)
-			continue
-		}
-
-		// Track the instance for overlap checking
-		if cronJob.OverlapPolicy == "skip" {
-			if err := b.client.Set(ctx, cronInstanceKey(name), created.ID, 0).Err(); err != nil {
-				slog.Error("cron: error tracking instance", "name", name, "error", err)
-			}
-		}
-
-		b.updateCronNextRun(ctx, name, &cronJob, parser, now)
+		b.processDueCronJob(ctx, name, now, parser)
 	}
 
 	return nil
+}
+
+// processDueCronJob evaluates a single cron job and fires it if due. Firing is
+// guarded by a per-tick leader-election lock so multiple server instances do
+// not double-fire, and it respects the "skip" overlap policy.
+func (b *RedisBackend) processDueCronJob(ctx context.Context, name string, now time.Time, parser cron.Parser) {
+	data, err := b.client.Get(ctx, cronKey(name)).Result()
+	if err != nil {
+		return
+	}
+
+	var cronJob core.CronJob
+	if err := json.Unmarshal([]byte(data), &cronJob); err != nil {
+		return
+	}
+
+	if cronJob.NextRunAt == "" {
+		return
+	}
+
+	nextRun, err := time.Parse(core.TimeFormat, cronJob.NextRunAt)
+	if err != nil || now.Before(nextRun) {
+		return
+	}
+
+	// Leader election with SET NX
+	lockKey := fmt.Sprintf("ojs:cron_lock:%s:%d", name, nextRun.Unix())
+	//nolint:staticcheck // SA1019: SetNX is the correct atomic primitive for cron leader-election; the Set+NX replacement changes the bool acquisition contract.
+	acquired, err := b.client.SetNX(ctx, lockKey, "1", CronLockTTL).Result()
+	if err != nil || !acquired {
+		return
+	}
+
+	// Check overlap policy
+	if cronJob.OverlapPolicy == "skip" && b.shouldSkipCronFiring(ctx, name) {
+		b.updateCronNextRun(ctx, name, &cronJob, parser, now)
+		return
+	}
+
+	// Fire the cron job
+	created, pushErr := b.Push(ctx, cronTemplateJob(&cronJob))
+	if pushErr != nil {
+		slog.Error("cron: error firing job", "name", name, "error", pushErr)
+		return
+	}
+
+	// Track the instance for overlap checking
+	if cronJob.OverlapPolicy == "skip" {
+		if err := b.client.Set(ctx, cronInstanceKey(name), created.ID, 0).Err(); err != nil {
+			slog.Error("cron: error tracking instance", "name", name, "error", err)
+		}
+	}
+
+	b.updateCronNextRun(ctx, name, &cronJob, parser, now)
+}
+
+// cronTemplateJob builds the job to enqueue from a cron job's template,
+// defaulting the queue and applying the cron visibility timeout.
+func cronTemplateJob(cronJob *core.CronJob) *core.Job {
+	var jobType string
+	var args json.RawMessage
+	var queue string
+	if cronJob.JobTemplate != nil {
+		jobType = cronJob.JobTemplate.Type
+		args = cronJob.JobTemplate.Args
+		if cronJob.JobTemplate.Options != nil {
+			queue = cronJob.JobTemplate.Options.Queue
+		}
+	}
+	if queue == "" {
+		queue = "default"
+	}
+
+	cronVisTimeout := CronVisibilityTimeoutMs
+	return &core.Job{
+		Type:                jobType,
+		Args:                args,
+		Queue:               queue,
+		VisibilityTimeoutMs: &cronVisTimeout,
+	}
 }
 
 // shouldSkipCronFiring checks if a cron job should be skipped due to overlap policy.
@@ -239,7 +249,7 @@ func (b *RedisBackend) updateCronNextRun(ctx context.Context, name string, cronJ
 	if expr == "" {
 		expr = cronJob.Schedule
 	}
-	schedule, err := parser.Parse(expr)
+	schedule, err := parseCronScheduleTZ(parser, expr, cronJob.Timezone)
 	if err != nil {
 		slog.Error("cron: error parsing expression", "name", name, "error", err)
 		return
