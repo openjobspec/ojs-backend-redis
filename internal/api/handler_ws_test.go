@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -262,5 +263,88 @@ func TestWSHandler_InvalidJSON(t *testing.T) {
 	json.Unmarshal(data, &resp)
 	if resp.Type != "error" {
 		t.Errorf("expected error, got %s", resp.Type)
+	}
+}
+
+func TestWSHandler_QueueMustBeRegistered(t *testing.T) {
+	backend := &mockBackend{
+		listQueuesFunc: func(context.Context) ([]core.QueueInfo, error) {
+			return []core.QueueInfo{{Name: "registered", Status: "active"}}, nil
+		},
+	}
+	handler := NewWSHandler(backend, newMockSubscriber())
+	server := httptest.NewServer(http.HandlerFunc(handler.Handle))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	connection, _, err := websocket.Dial(ctx, "ws"+server.URL[4:], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close(websocket.StatusNormalClosure, "")
+
+	if err := connection.Write(ctx, websocket.MessageText,
+		[]byte(`{"action":"subscribe","channel":"queue:unregistered"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := connection.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response wsResponse
+	if err := json.Unmarshal(payload, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Type != "error" || response.Code != "not_found" {
+		t.Fatalf("unregistered queue response = %+v", response)
+	}
+}
+
+func TestWSHandler_SubscriptionCeiling(t *testing.T) {
+	handler := NewWSHandler(&mockBackend{}, newMockSubscriber())
+	server := httptest.NewServer(http.HandlerFunc(handler.Handle))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, _, err := websocket.Dial(ctx, "ws"+server.URL[4:], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close(websocket.StatusNormalClosure, "")
+
+	for index := 0; index < wsMaxSubscriptionsPerConnection; index++ {
+		message := fmt.Sprintf(`{"action":"subscribe","channel":"job:job-%d"}`, index)
+		if err := connection.Write(ctx, websocket.MessageText, []byte(message)); err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := connection.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response wsResponse
+		if err := json.Unmarshal(payload, &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Type != "subscribed" {
+			t.Fatalf("subscription %d response = %+v", index, response)
+		}
+	}
+
+	if err := connection.Write(ctx, websocket.MessageText,
+		[]byte(`{"action":"subscribe","channel":"job:over-limit"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := connection.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response wsResponse
+	if err := json.Unmarshal(payload, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Type != "error" || response.Code != "resource_exhausted" {
+		t.Fatalf("over-limit response = %+v", response)
 	}
 }

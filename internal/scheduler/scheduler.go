@@ -13,6 +13,7 @@ type SchedulerBackend interface {
 	PromoteRetries(ctx context.Context) error
 	RequeueStalled(ctx context.Context) error
 	FireCronJobs(ctx context.Context) error
+	DrainWorkflowEffects(ctx context.Context) error
 }
 
 // Config holds configurable scheduler intervals.
@@ -53,11 +54,12 @@ func New(backend SchedulerBackend, cfg Config) *Scheduler {
 
 // Start begins all background scheduling goroutines.
 func (s *Scheduler) Start() {
-	s.wg.Add(4)
+	s.wg.Add(5)
 	go s.runLoop("scheduled-promoter", s.config.PromoteInterval, s.backend.PromoteScheduled)
 	go s.runLoop("retry-promoter", s.config.RetryInterval, s.backend.PromoteRetries)
 	go s.runLoop("stalled-reaper", s.config.ReaperInterval, s.backend.RequeueStalled)
 	go s.runLoop("cron-scheduler", s.config.CronInterval, s.backend.FireCronJobs)
+	go s.runLoop("workflow-effects", s.config.ReaperInterval, s.backend.DrainWorkflowEffects)
 }
 
 // Stop signals all background goroutines to stop and waits for them to finish.

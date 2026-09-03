@@ -7,6 +7,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-09-02
+
+### Changed
+- Upgraded gRPC, OpenTelemetry, Chi, and Go networking dependencies to patched
+  releases and raised the minimum Go version to 1.25.
+- Corrected authentication, uniqueness, batch atomicity, visibility/retry,
+  realtime, and workflow recovery behavior.
+- CI now runs integration-tagged tests against its provisioned Redis service.
+- Aligned release dependencies and hardened standalone CI, release artifacts,
+  checksums, and provenance for the coordinated 0.5.0 train.
+
+## [0.4.1] - 2026-04-21
+
+### Fixed
+- Added deterministic scheduler shutdown and closed a cancellation leak.
+- Propagated previously ignored codec and administration errors.
+
 ## [0.4.0] - 2026-04-20
 
 ### Changed

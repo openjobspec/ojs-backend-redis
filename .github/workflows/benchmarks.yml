@@ -10,6 +10,10 @@ permissions:
   contents: write
   pull-requests: write
 
+env:
+  GOWORK: "off"
+  GOFLAGS: "-mod=readonly"
+
 jobs:
   benchmark:
     name: Performance Benchmarks
@@ -21,16 +25,16 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run benchmarks
+      - name: Run mocked HTTP adapter benchmarks
         run: |
-          go test ./internal/api/ -bench=. -benchmem -count=5 -run='^$' | tee /tmp/bench-results.txt
+          go test ./internal/api/ -bench=. -benchmem -count=5 -run='^$' | tee benchmark-results.txt
 
       - name: Store benchmark result
-        uses: benchmark-action/github-action-benchmark@v1
+        uses: benchmark-action/github-action-benchmark@4bdcce38c94cec68da58d012ac24b7b1155efe8b # v1.20.7
         with:
           name: OJS Redis Backend Benchmarks
           tool: go
-          output-file-path: /tmp/bench-results.txt
+          output-file-path: benchmark-results.txt
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: ${{ github.ref == 'refs/heads/main' }}
           alert-threshold: '150%'

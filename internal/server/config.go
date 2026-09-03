@@ -2,6 +2,8 @@ package server
 
 import (
 	commonconfig "github.com/openjobspec/ojs-go-backend-common/config"
+
+	"github.com/openjobspec/ojs-backend-redis/internal/auth"
 )
 
 // Config holds server configuration from environment variables.
@@ -10,6 +12,19 @@ type Config struct {
 	RedisURL          string
 	RedisPoolSize     int
 	RedisMinIdleConns int
+}
+
+// Authenticator applies the server-wide authentication precedence shared by
+// HTTP and gRPC: OIDC first, then static API key.
+func (c Config) Authenticator() *auth.Authenticator {
+	switch {
+	case c.OIDCIssuer != "":
+		return auth.NewOIDC(c.OIDCIssuer, c.OIDCClientID)
+	case c.APIKey != "":
+		return auth.NewAPIKey(c.APIKey)
+	default:
+		return nil
+	}
 }
 
 // LoadConfig reads configuration from environment variables with defaults.

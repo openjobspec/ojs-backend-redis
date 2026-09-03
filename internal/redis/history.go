@@ -69,7 +69,11 @@ func (b *RedisBackend) GetJobHistory(ctx context.Context, jobID string, limit in
 			break
 		}
 		var event core.HistoryEvent
-		if err := json.Unmarshal([]byte(r.Member.(string)), &event); err != nil {
+		member, ok := r.Member.(string)
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal([]byte(member), &event); err != nil {
 			continue
 		}
 		events = append(events, &event)
@@ -150,4 +154,3 @@ func (b *RedisBackend) PurgeHistory(ctx context.Context, olderThan time.Duration
 	}
 	return deleted, nil
 }
-

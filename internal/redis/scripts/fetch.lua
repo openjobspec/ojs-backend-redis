@@ -1,94 +1,91 @@
--- fetch.lua: Atomic pop + expiry check + state transition
+-- fetch.lua: atomically claim the highest-priority available job.
 --
--- Dequeues the highest-priority job from the given queue's available sorted
--- set, validates it hasn't expired, and transitions it to active state in a
--- single atomic operation. Uses ZPOPMIN for contention-free dequeueing — only
--- one worker can ever receive a given job.
---
--- State transition: available → active  (or available → discarded if expired)
---
--- Pre-conditions:
---   - Queue's available sorted set exists and contains scored job IDs
---   - Job hash (ojs:job:<id>) exists with at least "state" and "queue" fields
---
--- Post-conditions (success):
---   - Job state = "active", started_at set, worker_id set
---   - Job added to queue's active set (ojs:queue:<q>:active)
---   - Visibility timeout key set (ojs:visibility:<id>) with deadline in ms
---   - Job removed from available sorted set (done by ZPOPMIN)
---
--- Post-conditions (expired):
---   - Job state = "discarded", removed from available set
---
--- Atomicity: Single ZPOPMIN ensures exactly-once delivery. All subsequent
--- state mutations happen within the same Lua execution context, so no other
--- command can interleave between pop and state update.
---
--- Priority scoring: score = (100 - priority) * 1e15 + enqueue_time_ms
--- Lower score = higher priority; ties broken by enqueue order (FIFO).
---
--- ARGV[1] = queue name
--- ARGV[2] = now_formatted (RFC3339 for started_at)
--- ARGV[3] = worker_id
--- ARGV[4] = now_ms (for visibility deadline)
--- ARGV[5] = vis_timeout_ms (request-level, "0" if not set)
--- ARGV[6] = default_vis_timeout_ms
--- Returns: {status, job_id}
---   status 0 = success
---   status 1 = no job available (queue empty)
---   status 3 = expired (job discarded, caller should retry)
+-- A successful available -> active transition increments attempt. Every key
+-- needed for that candidate is type-checked before the first candidate
+-- mutation, so WRONGTYPE cannot pop and lose the job.
 
 local queue = ARGV[1]
 local now_formatted = ARGV[2]
 local worker_id = ARGV[3]
 local now_ms = tonumber(ARGV[4])
-local vis_timeout_ms = tonumber(ARGV[5])
-local default_vis_timeout_ms = tonumber(ARGV[6])
+local requested_visibility_ms = tonumber(ARGV[5])
+local default_visibility_ms = tonumber(ARGV[6])
 
 local prefix = "ojs:"
 local available_key = prefix .. "queue:" .. queue .. ":available"
+local active_key = prefix .. "queue:" .. queue .. ":active"
 
--- Atomic pop from available queue (lowest score = highest priority)
-local results = redis.call("ZPOPMIN", available_key, 1)
-if #results == 0 then
-    return {1}
+local function key_type(key)
+    return redis.call("TYPE", key).ok
 end
 
-local job_id = results[1]
-local job_key = prefix .. "job:" .. job_id
+local available_type = key_type(available_key)
+if available_type ~= "none" and available_type ~= "zset" then
+    return redis.error_reply("fetch available key must be a sorted set")
+end
+local active_type = key_type(active_key)
+if active_type ~= "none" and active_type ~= "set" then
+    return redis.error_reply("fetch active key must be a set")
+end
+if now_ms == nil or requested_visibility_ms == nil or default_visibility_ms == nil then
+    return redis.error_reply("fetch timing arguments must be numeric")
+end
 
--- Check if job has expired (expires_at is RFC3339 UTC, lexicographically comparable)
-local expires_at = redis.call("HGET", job_key, "expires_at")
-if expires_at and expires_at ~= false and expires_at ~= "" then
-    if expires_at < now_formatted then
-        -- Discard expired job
-        redis.call("HSET", job_key, "state", "discarded")
-        return {3, job_id}
+while true do
+    local ids = redis.call("ZRANGE", available_key, 0, 0)
+    if #ids == 0 then
+        return {1}
+    end
+
+    local job_id = ids[1]
+    local job_key = prefix .. "job:" .. job_id
+    local job_type = key_type(job_key)
+    if job_type == "none" then
+        redis.call("ZREM", available_key, job_id)
+    elseif job_type ~= "hash" then
+        return redis.error_reply("fetch job key must be a hash")
+    else
+        local state = redis.call("HGET", job_key, "state") or ""
+        if state ~= "available" then
+            redis.call("ZREM", available_key, job_id)
+        else
+            local visibility_key = prefix .. "visibility:" .. job_id
+            local visibility_type = key_type(visibility_key)
+            if visibility_type ~= "none" and visibility_type ~= "string" then
+                return redis.error_reply("fetch visibility key must be a string")
+            end
+
+            local expires_at = redis.call("HGET", job_key, "expires_at") or ""
+            if expires_at ~= "" and expires_at < now_formatted then
+                redis.call("ZREM", available_key, job_id)
+                redis.call("HSET", job_key,
+                    "state", "discarded",
+                    "completed_at", now_formatted)
+                return {3, job_id}
+            end
+
+            local effective_visibility_ms = requested_visibility_ms
+            if effective_visibility_ms <= 0 then
+                effective_visibility_ms =
+                    tonumber(redis.call("HGET", job_key, "visibility_timeout_ms") or "0") or 0
+            end
+            if effective_visibility_ms <= 0 then
+                effective_visibility_ms = default_visibility_ms
+            end
+            if effective_visibility_ms <= 0 then
+                return redis.error_reply("fetch visibility timeout must be positive")
+            end
+
+            local attempt = (tonumber(redis.call("HGET", job_key, "attempt") or "0") or 0) + 1
+            redis.call("ZREM", available_key, job_id)
+            redis.call("HSET", job_key,
+                "state", "active",
+                "started_at", now_formatted,
+                "worker_id", worker_id,
+                "attempt", tostring(attempt))
+            redis.call("SADD", active_key, job_id)
+            redis.call("SET", visibility_key, tostring(now_ms + effective_visibility_ms))
+            return {0, job_id, tostring(attempt)}
+        end
     end
 end
-
--- Determine effective visibility timeout: request > job-level > default
-local effective_vis = vis_timeout_ms
-if effective_vis <= 0 then
-    local job_vis = redis.call("HGET", job_key, "visibility_timeout_ms")
-    if job_vis and job_vis ~= false and job_vis ~= "" then
-        effective_vis = tonumber(job_vis) or 0
-    end
-end
-if effective_vis <= 0 then
-    effective_vis = default_vis_timeout_ms
-end
-
--- Update job state to active
-redis.call("HSET", job_key,
-    "state", "active",
-    "started_at", now_formatted,
-    "worker_id", worker_id)
-
--- Add to active set
-redis.call("SADD", prefix .. "queue:" .. queue .. ":active", job_id)
-
--- Set visibility timeout (stored as Unix milliseconds)
-redis.call("SET", prefix .. "visibility:" .. job_id, now_ms + effective_vis)
-
-return {0, job_id}

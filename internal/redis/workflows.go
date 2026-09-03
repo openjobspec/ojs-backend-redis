@@ -1,14 +1,19 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/openjobspec/ojs-backend-redis/internal/core"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 // CreateWorkflow creates and starts a workflow.
@@ -146,7 +151,17 @@ func (b *RedisBackend) CancelWorkflow(ctx context.Context, id string) (*core.Wor
 		)
 	}
 
-	// Cancel all jobs belonging to this workflow
+	wf.State = "cancelled"
+	wf.CompletedAt = core.NowFormatted()
+	if err := b.client.HSet(ctx, workflowKey(id), map[string]any{
+		"state":        "cancelled",
+		"completed_at": wf.CompletedAt,
+	}).Err(); err != nil {
+		return nil, fmt.Errorf("mark workflow cancelled: %w", err)
+	}
+
+	// Fence the workflow first, then cancel all of its jobs. Their durable
+	// outcome markers see a non-running workflow and cannot fire callbacks.
 	jobIDs, _ := b.client.LRange(ctx, workflowKey(id)+":jobs", 0, -1).Result()
 	for _, jobID := range jobIDs {
 		jobState, _ := b.client.HGet(ctx, jobKey(jobID), "state").Result()
@@ -157,167 +172,293 @@ func (b *RedisBackend) CancelWorkflow(ctx context.Context, id string) (*core.Wor
 		}
 	}
 
-	wf.State = "cancelled"
-	wf.CompletedAt = core.NowFormatted()
-
-	if err := b.client.HSet(ctx, workflowKey(id), map[string]any{
-		"state":        "cancelled",
-		"completed_at": wf.CompletedAt,
-	}).Err(); err != nil {
-		slog.Error("workflow: error updating cancelled workflow", "workflow_id", id, "error", err)
-	}
-
 	return wf, nil
 }
 
-// AdvanceWorkflow is called after ACK or NACK to update workflow state.
-// Uses an atomic Lua script to prevent race conditions when multiple jobs
-// complete simultaneously.
-func (b *RedisBackend) AdvanceWorkflow(ctx context.Context, workflowID string, jobID string, result json.RawMessage, failed bool) error {
-	// Get the job's workflow step index
-	stepStr, _ := b.client.HGet(ctx, jobKey(jobID), "workflow_step").Result()
+// AdvanceWorkflow records one job outcome exactly once and drains any durable
+// next-step/callback effects.
+func (b *RedisBackend) AdvanceWorkflow(
+	ctx context.Context,
+	workflowID, jobID string,
+	result json.RawMessage,
+	failed bool,
+) error {
+	_, err := b.advanceWorkflowJob(ctx, workflowID, jobID, result, failed)
+	return err
+}
 
+func (b *RedisBackend) advanceWorkflowJob(
+	ctx context.Context,
+	workflowID, jobID string,
+	result json.RawMessage,
+	failed bool,
+) (bool, error) {
+	step, err := b.client.HGet(ctx, jobKey(jobID), "workflow_step").Result()
+	if err == goredis.Nil {
+		step = "0"
+	} else if err != nil {
+		return false, fmt.Errorf("read workflow step: %w", err)
+	}
 	failedFlag := "0"
 	if failed {
 		failedFlag = "1"
 	}
 
-	resultStr := ""
-	if len(result) > 0 {
-		resultStr = string(result)
-	}
-
-	res, err := advanceWorkflowScript.Run(ctx, b.client, nil,
+	response, err := advanceWorkflowScript.Run(ctx, b.client, nil,
 		workflowID,
+		jobID,
 		failedFlag,
-		stepStr,
-		resultStr,
+		step,
+		string(result),
 		core.NowFormatted(),
+		core.NewUUIDv7(),
+		core.NewUUIDv7(),
+		core.NewUUIDv7(),
+		core.NewUUIDv7(),
 	).Result()
 	if err != nil {
-		return fmt.Errorf("advance workflow: %w", err)
+		return false, fmt.Errorf("advance workflow: %w", err)
 	}
-
-	status, data := parseLuaResult(res)
-	if status == luaStatusNotFound || len(data) == 0 {
-		return nil
+	statusCode, data := parseLuaResult(response)
+	if statusCode == luaStatusNotFound {
+		return false, nil
 	}
-
+	if statusCode != luaStatusOK || len(data) == 0 {
+		return false, fmt.Errorf("advance workflow: unexpected script result %v", response)
+	}
 	action, _ := data[0].(string)
-	switch action {
-	case "chain_next":
-		nextStepIdx := 0
-		if len(data) > 1 {
-			nextStepStr, _ := data[1].(string)
-			nextStepIdx, _ = strconv.Atoi(nextStepStr)
-		}
-		wfData, _ := b.client.HGetAll(ctx, workflowKey(workflowID)).Result()
-		if len(wfData) > 0 {
-			return b.enqueueChainStep(ctx, workflowID, wfData, nextStepIdx)
-		}
-	case "batch_completed":
-		wfData, _ := b.client.HGetAll(ctx, workflowKey(workflowID)).Result()
-		if len(wfData) > 0 {
-			b.fireBatchCallbacks(ctx, workflowID, wfData, false)
-		}
-	case "batch_failed":
-		wfData, _ := b.client.HGetAll(ctx, workflowKey(workflowID)).Result()
-		if len(wfData) > 0 {
-			b.fireBatchCallbacks(ctx, workflowID, wfData, true)
-		}
-	// "in_progress", "chain_failed", "completed", "failed": nothing more to do
-	}
-
-	return nil
+	applied := action != "already_applied" && action != "not_running"
+	drained, drainErr := b.drainWorkflowEffects(ctx, workflowID)
+	return applied || drained, drainErr
 }
 
-// enqueueChainStep enqueues the next step in a chain workflow.
-func (b *RedisBackend) enqueueChainStep(ctx context.Context, workflowID string, wfData map[string]string, stepIdx int) error {
-	// Load job definitions
-	var jobDefs []core.WorkflowJobRequest
-	if err := json.Unmarshal([]byte(wfData["job_defs"]), &jobDefs); err != nil {
-		return err
-	}
-
-	if stepIdx >= len(jobDefs) {
-		return nil
-	}
-
-	// Collect parent results from previous steps
-	var parentResults []json.RawMessage
-	resultsData, _ := b.client.HGetAll(ctx, workflowKey(workflowID)+":results").Result()
-	for i := 0; i < stepIdx; i++ {
-		if r, ok := resultsData[strconv.Itoa(i)]; ok {
-			parentResults = append(parentResults, json.RawMessage(r))
-		}
-	}
-
-	job := workflowJobToJob(jobDefs[stepIdx], workflowID, stepIdx)
-	job.ParentResults = parentResults
-
-	created, err := b.Push(ctx, job)
+// DrainWorkflowEffects recovers durable workflow outcomes and dispatch effects.
+// It is safe to run concurrently and repeatedly.
+func (b *RedisBackend) DrainWorkflowEffects(ctx context.Context) error {
+	var drainErrors []error
+	outcomes, err := b.client.HGetAll(ctx, workflowPendingOutcomesKey()).Result()
 	if err != nil {
-		return err
+		drainErrors = append(drainErrors, fmt.Errorf("list pending workflow outcomes: %w", err))
+	} else {
+		jobIDs := make([]string, 0, len(outcomes))
+		for jobID := range outcomes {
+			jobIDs = append(jobIDs, jobID)
+		}
+		sort.Strings(jobIDs)
+		for _, jobID := range jobIDs {
+			if _, outcomeErr := b.drainWorkflowOutcome(ctx, jobID, outcomes[jobID]); outcomeErr != nil {
+				drainErrors = append(drainErrors, outcomeErr)
+			}
+		}
 	}
 
-	if err := b.client.RPush(ctx, workflowKey(workflowID)+":jobs", created.ID).Err(); err != nil {
-		slog.Error("workflow: error tracking job", "job_id", created.ID, "workflow_id", workflowID, "error", err)
+	workflowIDs, err := b.client.SMembers(ctx, workflowPendingEffectsKey()).Result()
+	if err != nil {
+		drainErrors = append(drainErrors, fmt.Errorf("list pending workflow effects: %w", err))
+	} else {
+		sort.Strings(workflowIDs)
+		for _, workflowID := range workflowIDs {
+			if _, effectErr := b.drainWorkflowEffects(ctx, workflowID); effectErr != nil {
+				drainErrors = append(drainErrors, effectErr)
+			}
+		}
+	}
+	return errors.Join(drainErrors...)
+}
+
+func (b *RedisBackend) drainWorkflowOutcome(
+	ctx context.Context,
+	jobID, outcome string,
+) (bool, error) {
+	job, err := b.Info(ctx, jobID)
+	if err != nil {
+		return false, fmt.Errorf("load pending workflow outcome job %q: %w", jobID, err)
+	}
+	failed := outcome == core.StateCancelled || outcome == core.StateDiscarded
+	applied, err := b.advanceWorkflowJob(ctx, job.WorkflowID, jobID, job.Result, failed)
+	if err != nil {
+		return false, err
+	}
+	if err := b.client.HDel(ctx, workflowPendingOutcomesKey(), jobID).Err(); err != nil {
+		return applied, fmt.Errorf("complete workflow outcome %q: %w", jobID, err)
+	}
+	return true, nil
+}
+
+func (b *RedisBackend) recoverWorkflowOutcome(ctx context.Context, jobID string) (bool, error) {
+	outcome, err := b.client.HGet(ctx, workflowPendingOutcomesKey(), jobID).Result()
+	if err == goredis.Nil {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read pending workflow outcome: %w", err)
+	}
+	return b.drainWorkflowOutcome(ctx, jobID, outcome)
+}
+
+func (b *RedisBackend) drainWorkflowEffects(
+	ctx context.Context,
+	workflowID string,
+) (bool, error) {
+	effects, err := b.client.HGetAll(ctx, workflowEffectsKey(workflowID)).Result()
+	if err != nil {
+		return false, fmt.Errorf("read workflow effects: %w", err)
+	}
+	if len(effects) == 0 {
+		if err := b.client.SRem(ctx, workflowPendingEffectsKey(), workflowID).Err(); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	workflow, err := b.client.HGetAll(ctx, workflowKey(workflowID)).Result()
+	if err != nil || len(workflow) == 0 {
+		return false, fmt.Errorf("read workflow %q for effects: %w", workflowID, err)
+	}
+
+	fields := make([]string, 0, len(effects))
+	for field := range effects {
+		fields = append(fields, field)
+	}
+	sort.Strings(fields)
+
+	drained := false
+	var effectErrors []error
+	for _, field := range fields {
+		job, track, buildErr := b.workflowEffectJob(ctx, workflowID, workflow, field, effects[field])
+		if buildErr != nil {
+			effectErrors = append(effectErrors, buildErr)
+			continue
+		}
+		if dispatchErr := b.dispatchWorkflowEffect(ctx, job); dispatchErr != nil {
+			effectErrors = append(effectErrors, dispatchErr)
+			continue
+		}
+		trackFlag := "0"
+		if track {
+			trackFlag = "1"
+		}
+		if _, completeErr := completeWorkflowEffectScript.Run(
+			ctx,
+			b.client,
+			nil,
+			workflowID,
+			field,
+			job.ID,
+			trackFlag,
+		).Result(); completeErr != nil {
+			effectErrors = append(effectErrors, fmt.Errorf("complete workflow effect %q: %w", field, completeErr))
+			continue
+		}
+		drained = true
+	}
+	return drained, errors.Join(effectErrors...)
+}
+
+func (b *RedisBackend) workflowEffectJob(
+	ctx context.Context,
+	workflowID string,
+	workflow map[string]string,
+	field, jobID string,
+) (*core.Job, bool, error) {
+	if strings.HasPrefix(field, "chain:") {
+		step, err := strconv.Atoi(strings.TrimPrefix(field, "chain:"))
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid chain effect %q", field)
+		}
+		var definitions []core.WorkflowJobRequest
+		if err := json.Unmarshal([]byte(workflow["job_defs"]), &definitions); err != nil {
+			return nil, false, fmt.Errorf("decode workflow definitions: %w", err)
+		}
+		if step < 0 || step >= len(definitions) {
+			return nil, false, fmt.Errorf("chain effect step %d is out of range", step)
+		}
+		job := workflowJobToJob(definitions[step], workflowID, step)
+		job.ID = jobID
+		results, err := b.client.HGetAll(ctx, workflowKey(workflowID)+":results").Result()
+		if err != nil {
+			return nil, false, fmt.Errorf("read workflow results: %w", err)
+		}
+		for index := 0; index < step; index++ {
+			if result, ok := results[strconv.Itoa(index)]; ok {
+				job.ParentResults = append(job.ParentResults, json.RawMessage(result))
+			}
+		}
+		return job, true, nil
+	}
+
+	if strings.HasPrefix(field, "callback:") {
+		var callbacks core.WorkflowCallbacks
+		if err := json.Unmarshal([]byte(workflow["callbacks"]), &callbacks); err != nil {
+			return nil, false, fmt.Errorf("decode workflow callbacks: %w", err)
+		}
+		var callback *core.WorkflowCallback
+		switch strings.TrimPrefix(field, "callback:") {
+		case "on_complete":
+			callback = callbacks.OnComplete
+		case "on_success":
+			callback = callbacks.OnSuccess
+		case "on_failure":
+			callback = callbacks.OnFailure
+		}
+		if callback == nil {
+			return nil, false, fmt.Errorf("workflow callback effect %q has no definition", field)
+		}
+		job := &core.Job{ID: jobID, Type: callback.Type, Args: callback.Args, Queue: "default"}
+		applyStoredEnqueueOptions(job, callback.Options)
+		return job, false, nil
+	}
+	return nil, false, fmt.Errorf("unknown workflow effect %q", field)
+}
+
+func (b *RedisBackend) dispatchWorkflowEffect(ctx context.Context, expected *core.Job) error {
+	_, err := b.Push(ctx, expected)
+	if err == nil {
+		return nil
+	}
+	var ojsErr *core.OJSError
+	if !errors.As(err, &ojsErr) || ojsErr.Code != core.ErrCodeDuplicate {
+		return fmt.Errorf("dispatch workflow effect %q: %w", expected.ID, err)
+	}
+	existing, infoErr := b.Info(ctx, expected.ID)
+	if infoErr != nil {
+		return fmt.Errorf("reconcile workflow effect %q: %w", expected.ID, infoErr)
+	}
+	if existing.Type != expected.Type || existing.Queue != expected.Queue ||
+		existing.WorkflowID != expected.WorkflowID || existing.WorkflowStep != expected.WorkflowStep ||
+		!bytes.Equal(existing.Args, expected.Args) {
+		return fmt.Errorf("workflow effect job ID %q belongs to a different job", expected.ID)
 	}
 	return nil
 }
 
-// fireBatchCallbacks fires callback jobs based on batch outcome.
-func (b *RedisBackend) fireBatchCallbacks(ctx context.Context, workflowID string, wfData map[string]string, hasFailure bool) {
-	cbStr, ok := wfData["callbacks"]
-	if !ok || cbStr == "" {
+func applyStoredEnqueueOptions(job *core.Job, options *core.EnqueueOptions) {
+	if options == nil {
 		return
 	}
-
-	var callbacks core.WorkflowCallbacks
-	if err := json.Unmarshal([]byte(cbStr), &callbacks); err != nil {
-		slog.Error("workflow: error parsing callbacks", "workflow_id", workflowID, "error", err)
-		return
+	if options.Queue != "" {
+		job.Queue = options.Queue
 	}
-
-	// on_complete always fires
-	if callbacks.OnComplete != nil {
-		b.fireCallback(ctx, callbacks.OnComplete)
+	job.Priority = options.Priority
+	job.TimeoutMs = options.TimeoutMs
+	job.Tags = append([]string(nil), options.Tags...)
+	job.VisibilityTimeoutMs = options.VisibilityTimeoutMs
+	job.RateLimit = options.RateLimit
+	if options.ScheduledAt != "" {
+		job.ScheduledAt = options.ScheduledAt
+	} else if options.DelayUntil != "" {
+		job.ScheduledAt = options.DelayUntil
 	}
-
-	// on_success fires only when all jobs succeeded
-	if !hasFailure && callbacks.OnSuccess != nil {
-		b.fireCallback(ctx, callbacks.OnSuccess)
+	job.ExpiresAt = options.ExpiresAt
+	if len(options.Metadata) > 0 {
+		job.Meta = append(json.RawMessage(nil), options.Metadata...)
 	}
-
-	// on_failure fires when any job failed
-	if hasFailure && callbacks.OnFailure != nil {
-		b.fireCallback(ctx, callbacks.OnFailure)
+	job.Retry = options.RetryPolicy
+	if job.Retry == nil {
+		job.Retry = options.Retry
 	}
-}
-
-// fireCallback creates a job from a workflow callback definition.
-func (b *RedisBackend) fireCallback(ctx context.Context, cb *core.WorkflowCallback) {
-	queue := "default"
-	if cb.Options != nil && cb.Options.Queue != "" {
-		queue = cb.Options.Queue
+	if job.Retry != nil {
+		maxAttempts := job.Retry.MaxAttempts
+		job.MaxAttempts = &maxAttempts
 	}
-	if _, err := b.Push(ctx, &core.Job{
-		Type:  cb.Type,
-		Args:  cb.Args,
-		Queue: queue,
-	}); err != nil {
-		slog.Error("workflow: error firing callback", "type", cb.Type, "error", err)
-	}
-}
-
-// advanceWorkflow advances a workflow when a job completes or fails.
-func (b *RedisBackend) advanceWorkflow(ctx context.Context, jobID, state string, result []byte) error {
-	// Check if this job belongs to a workflow
-	wfID, _ := b.client.HGet(ctx, jobKey(jobID), "workflow_id").Result()
-	if wfID == "" {
-		return nil
-	}
-
-	failed := state == core.StateDiscarded || state == core.StateCancelled
-	return b.AdvanceWorkflow(ctx, wfID, jobID, json.RawMessage(result), failed)
+	job.Unique = options.Unique
 }

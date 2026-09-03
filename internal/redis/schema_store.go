@@ -100,7 +100,10 @@ func (b *RedisBackend) ListVersions(ctx context.Context, jobType string) ([]*cor
 
 	var versions []*core.SchemaVersion
 	for _, m := range members {
-		v := m.Member.(string)
+		v, ok := m.Member.(string)
+		if !ok {
+			continue
+		}
 		createdAtMs := int64(m.Score)
 		versions = append(versions, &core.SchemaVersion{
 			Version:   v,
@@ -159,7 +162,12 @@ func (b *RedisBackend) DeleteSchema(ctx context.Context, jobType string, version
 	currentLatest, _ := b.client.Get(ctx, schemaLatestKey(jobType)).Result()
 	if currentLatest == version {
 		// Find the new latest (highest score = most recent)
-		members, err := b.client.ZRevRange(ctx, schemaVersionsKey(jobType), 0, 0).Result()
+		members, err := b.client.ZRangeArgs(ctx, redis.ZRangeArgs{
+			Key:   schemaVersionsKey(jobType),
+			Start: 0,
+			Stop:  0,
+			Rev:   true,
+		}).Result()
 		if err == nil && len(members) > 0 {
 			b.client.Set(ctx, schemaLatestKey(jobType), members[0], 0)
 		} else {

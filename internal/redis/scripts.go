@@ -40,21 +40,33 @@ var (
 
 	//go:embed scripts/promote.lua
 	promoteScriptSrc string
+
+	//go:embed scripts/heartbeat.lua
+	heartbeatScriptSrc string
+
+	//go:embed scripts/push_batch.lua
+	pushBatchScriptSrc string
+
+	//go:embed scripts/complete_workflow_effect.lua
+	completeWorkflowEffectScriptSrc string
 )
 
 // Pre-compiled Lua scripts (EVALSHA caching handled by go-redis).
 var (
-	fetchScript           *redisclient.Script
-	ackScript             *redisclient.Script
-	nackRequeueScript     *redisclient.Script
-	nackDiscardScript     *redisclient.Script
-	nackRetryScript       *redisclient.Script
-	cancelScript          *redisclient.Script
-	advanceWorkflowScript *redisclient.Script
-	requeueStalledScript  *redisclient.Script
-	retryDeadLetterScript *redisclient.Script
-	uniqueCheckScript     *redisclient.Script
-	promoteScript         *redisclient.Script
+	fetchScript                  *redisclient.Script
+	ackScript                    *redisclient.Script
+	nackRequeueScript            *redisclient.Script
+	nackDiscardScript            *redisclient.Script
+	nackRetryScript              *redisclient.Script
+	cancelScript                 *redisclient.Script
+	advanceWorkflowScript        *redisclient.Script
+	requeueStalledScript         *redisclient.Script
+	retryDeadLetterScript        *redisclient.Script
+	uniqueCheckScript            *redisclient.Script
+	promoteScript                *redisclient.Script
+	heartbeatScript              *redisclient.Script
+	pushBatchScript              *redisclient.Script
+	completeWorkflowEffectScript *redisclient.Script
 )
 
 func init() {
@@ -69,6 +81,9 @@ func init() {
 	retryDeadLetterScript = redisclient.NewScript(retryDeadLetterScriptSrc)
 	uniqueCheckScript = redisclient.NewScript(uniqueCheckScriptSrc)
 	promoteScript = redisclient.NewScript(promoteScriptSrc)
+	heartbeatScript = redisclient.NewScript(heartbeatScriptSrc)
+	pushBatchScript = redisclient.NewScript(pushBatchScriptSrc)
+	completeWorkflowEffectScript = redisclient.NewScript(completeWorkflowEffectScriptSrc)
 }
 
 // luaStatus represents the status codes returned by Lua scripts.

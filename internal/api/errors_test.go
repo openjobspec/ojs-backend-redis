@@ -163,10 +163,10 @@ func TestWriteError(t *testing.T) {
 
 func TestWriteError_IncludesRequestID(t *testing.T) {
 	tests := []struct {
-		name        string
-		requestID   string
-		wantInBody  bool
-		wantReqID   string
+		name       string
+		requestID  string
+		wantInBody bool
+		wantReqID  string
 	}{
 		{
 			name:       "X-Request-Id present is included in error body",

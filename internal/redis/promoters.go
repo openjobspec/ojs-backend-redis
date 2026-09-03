@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -50,21 +51,49 @@ func (b *RedisBackend) RequeueStalled(ctx context.Context) error {
 	now := time.Now()
 	nowMs := strconv.FormatInt(now.UnixMilli(), 10)
 	nowFormatted := core.FormatTime(now)
+	var recoveryErrors []error
 
 	for _, queue := range queues {
 		activeJobs, err := b.client.SMembers(ctx, queueActiveKey(queue)).Result()
 		if err != nil {
+			recoveryErrors = append(recoveryErrors, fmt.Errorf("list active jobs for %q: %w", queue, err))
 			continue
 		}
 
 		for _, jobID := range activeJobs {
-			if _, err := requeueStalledScript.Run(ctx, b.client, nil,
+			result, err := requeueStalledScript.Run(ctx, b.client, nil,
 				jobID, queue, nowFormatted, nowMs,
-			).Result(); err != nil {
-				slog.Error("requeue-stalled: error running requeue script", "job_id", jobID, "error", err)
+			).Result()
+			if err != nil {
+				recoveryErrors = append(recoveryErrors, fmt.Errorf("recover stalled job %q: %w", jobID, err))
+				continue
+			}
+			statusCode, data := parseLuaResult(result)
+			if statusCode != luaStatusOK || len(data) < 2 {
+				continue
+			}
+			action, _ := data[0].(string)
+			attempt, _ := data[1].(string)
+			if eventErr := b.RecordEvent(ctx, core.NewHistoryEvent(
+				jobID,
+				core.HistoryEventAttemptFailed,
+				core.SystemActor(),
+				map[string]any{
+					"attempt":    attempt,
+					"will_retry": action == "requeued",
+					"error":      "visibility timeout",
+				},
+			)); eventErr != nil {
+				slog.Warn("failed to record visibility-timeout event", "job_id", jobID, "error", eventErr)
+			}
+			if action == "discarded" {
+				if _, workflowErr := b.recoverWorkflowOutcome(ctx, jobID); workflowErr != nil {
+					recoveryErrors = append(recoveryErrors,
+						fmt.Errorf("advance workflow for timed-out job %q: %w", jobID, workflowErr))
+				}
 			}
 		}
 	}
 
-	return nil
+	return errors.Join(recoveryErrors...)
 }

@@ -9,7 +9,9 @@ import (
 	"github.com/openjobspec/ojs-backend-redis/internal/core"
 )
 
-// jobToHash converts a Job to a map for Redis HSET.
+// jobToHash converts a Job to a map for Redis HSET. The hash field names form
+// part of the on-disk storage contract and must not change. Field groups are
+// split into focused writers to keep each unit small and independently testable.
 func jobToHash(job *core.Job) (map[string]any, error) {
 	h := map[string]any{
 		"id":      job.ID,
@@ -19,6 +21,24 @@ func jobToHash(job *core.Job) (map[string]any, error) {
 		"attempt": strconv.Itoa(job.Attempt),
 	}
 
+	writeJobBlobFields(h, job)
+	writeJobTimestampFields(h, job)
+	writeJobNumberFields(h, job)
+	writeJobWorkflowFields(h, job)
+	if err := writeJobJSONFields(h, job); err != nil {
+		return nil, err
+	}
+
+	// Store unknown fields
+	for k, v := range job.UnknownFields {
+		h["x:"+k] = string(v)
+	}
+
+	return h, nil
+}
+
+// writeJobBlobFields writes raw/string payload fields that are stored verbatim.
+func writeJobBlobFields(h map[string]any, job *core.Job) {
 	if job.Args != nil {
 		h["args"] = string(job.Args)
 	}
@@ -28,15 +48,16 @@ func jobToHash(job *core.Job) (map[string]any, error) {
 	if len(job.Meta) > 0 {
 		h["meta"] = string(job.Meta)
 	}
-	if job.Priority != nil {
-		h["priority"] = strconv.Itoa(*job.Priority)
+	if len(job.Result) > 0 {
+		h["result"] = string(job.Result)
 	}
-	if job.MaxAttempts != nil {
-		h["max_attempts"] = strconv.Itoa(*job.MaxAttempts)
+	if len(job.Error) > 0 {
+		h["error"] = string(job.Error)
 	}
-	if job.TimeoutMs != nil {
-		h["timeout_ms"] = strconv.Itoa(*job.TimeoutMs)
-	}
+}
+
+// writeJobTimestampFields writes the RFC3339 timestamp fields when set.
+func writeJobTimestampFields(h map[string]any, job *core.Job) {
 	if job.CreatedAt != "" {
 		h["created_at"] = job.CreatedAt
 	}
@@ -55,62 +76,73 @@ func jobToHash(job *core.Job) (map[string]any, error) {
 	if job.ScheduledAt != "" {
 		h["scheduled_at"] = job.ScheduledAt
 	}
-	if len(job.Result) > 0 {
-		h["result"] = string(job.Result)
-	}
-	if len(job.Error) > 0 {
-		h["error"] = string(job.Error)
-	}
-	if len(job.Tags) > 0 {
-		tagsJSON, err := json.Marshal(job.Tags)
-		if err != nil {
-			return nil, fmt.Errorf("marshal tags: %w", err)
-		}
-		h["tags"] = string(tagsJSON)
-	}
-	if job.Retry != nil {
-		retryJSON, err := json.Marshal(job.Retry)
-		if err != nil {
-			return nil, fmt.Errorf("marshal retry policy: %w", err)
-		}
-		h["retry"] = string(retryJSON)
-	}
-	if job.Unique != nil {
-		uniqueJSON, err := json.Marshal(job.Unique)
-		if err != nil {
-			return nil, fmt.Errorf("marshal unique policy: %w", err)
-		}
-		h["unique"] = string(uniqueJSON)
-	}
 	if job.ExpiresAt != "" {
 		h["expires_at"] = job.ExpiresAt
+	}
+}
+
+// writeJobNumberFields writes the optional integer-pointer fields when set.
+func writeJobNumberFields(h map[string]any, job *core.Job) {
+	if job.Priority != nil {
+		h["priority"] = strconv.Itoa(*job.Priority)
+	}
+	if job.MaxAttempts != nil {
+		h["max_attempts"] = strconv.Itoa(*job.MaxAttempts)
+	}
+	if job.TimeoutMs != nil {
+		h["timeout_ms"] = strconv.Itoa(*job.TimeoutMs)
 	}
 	if job.VisibilityTimeoutMs != nil {
 		h["visibility_timeout_ms"] = strconv.Itoa(*job.VisibilityTimeoutMs)
 	}
+}
+
+// writeJobWorkflowFields writes workflow linkage fields.
+func writeJobWorkflowFields(h map[string]any, job *core.Job) {
 	if job.WorkflowID != "" {
 		h["workflow_id"] = job.WorkflowID
 	}
 	if job.WorkflowStep >= 0 && job.WorkflowID != "" {
 		h["workflow_step"] = strconv.Itoa(job.WorkflowStep)
 	}
+}
+
+// writeJobJSONFields marshals the structured fields, returning the first error.
+func writeJobJSONFields(h map[string]any, job *core.Job) error {
+	if len(job.Tags) > 0 {
+		tagsJSON, err := json.Marshal(job.Tags)
+		if err != nil {
+			return fmt.Errorf("marshal tags: %w", err)
+		}
+		h["tags"] = string(tagsJSON)
+	}
+	if job.Retry != nil {
+		retryJSON, err := json.Marshal(job.Retry)
+		if err != nil {
+			return fmt.Errorf("marshal retry policy: %w", err)
+		}
+		h["retry"] = string(retryJSON)
+	}
+	if job.Unique != nil {
+		uniqueJSON, err := json.Marshal(job.Unique)
+		if err != nil {
+			return fmt.Errorf("marshal unique policy: %w", err)
+		}
+		h["unique"] = string(uniqueJSON)
+	}
 	if len(job.ParentResults) > 0 {
 		prJSON, err := json.Marshal(job.ParentResults)
 		if err != nil {
-			return nil, fmt.Errorf("marshal parent results: %w", err)
+			return fmt.Errorf("marshal parent results: %w", err)
 		}
 		h["parent_results"] = string(prJSON)
 	}
-
-	// Store unknown fields
-	for k, v := range job.UnknownFields {
-		h["x:"+k] = string(v)
-	}
-
-	return h, nil
+	return nil
 }
 
-// hashToJob converts a Redis hash map to a Job.
+// hashToJob converts a Redis hash map to a Job. Reading is split by field type
+// (blobs, timestamps, numbers, JSON, workflow, unknown) to keep each mapper
+// small; the field names must stay in sync with jobToHash.
 func hashToJob(data map[string]string) *core.Job {
 	if len(data) == 0 {
 		return nil
@@ -123,6 +155,20 @@ func hashToJob(data map[string]string) *core.Job {
 		Queue: data["queue"],
 	}
 
+	readJobBlobFields(job, data)
+	readJobTimestampFields(job, data)
+	readJobIntPtrFields(job, data)
+	readJobCounterFields(job, data)
+	readJobPolicyFields(job, data)
+	readJobRawArrayFields(job, data)
+	readJobWorkflowFields(job, data)
+	readJobUnknownFields(job, data)
+
+	return job
+}
+
+// readJobBlobFields restores raw/string payload fields stored verbatim.
+func readJobBlobFields(job *core.Job, data map[string]string) {
 	if v, ok := data["args"]; ok {
 		job.Args = json.RawMessage(v)
 	}
@@ -132,28 +178,16 @@ func hashToJob(data map[string]string) *core.Job {
 	if v, ok := data["meta"]; ok && v != "" {
 		job.Meta = json.RawMessage(v)
 	}
-	if v, ok := data["priority"]; ok && v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			job.Priority = &n
-		}
+	if v, ok := data["result"]; ok && v != "" {
+		job.Result = json.RawMessage(v)
 	}
-	if v, ok := data["attempt"]; ok {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			slog.Warn("codec: invalid attempt value", "job_id", job.ID, "value", v, "error", err)
-		}
-		job.Attempt = n
+	if v, ok := data["error"]; ok && v != "" {
+		job.Error = json.RawMessage(v)
 	}
-	if v, ok := data["max_attempts"]; ok && v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			job.MaxAttempts = &n
-		}
-	}
-	if v, ok := data["timeout_ms"]; ok && v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			job.TimeoutMs = &n
-		}
-	}
+}
+
+// readJobTimestampFields restores the RFC3339 timestamp fields.
+func readJobTimestampFields(job *core.Job, data map[string]string) {
 	if v, ok := data["created_at"]; ok {
 		job.CreatedAt = v
 	}
@@ -172,12 +206,53 @@ func hashToJob(data map[string]string) *core.Job {
 	if v, ok := data["scheduled_at"]; ok && v != "" {
 		job.ScheduledAt = v
 	}
-	if v, ok := data["result"]; ok && v != "" {
-		job.Result = json.RawMessage(v)
+	if v, ok := data["expires_at"]; ok && v != "" {
+		job.ExpiresAt = v
 	}
-	if v, ok := data["error"]; ok && v != "" {
-		job.Error = json.RawMessage(v)
+}
+
+// readJobIntPtrFields restores the optional *int fields.
+func readJobIntPtrFields(job *core.Job, data map[string]string) {
+	if v, ok := data["priority"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			job.Priority = &n
+		}
 	}
+	if v, ok := data["max_attempts"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			job.MaxAttempts = &n
+		}
+	}
+	if v, ok := data["timeout_ms"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			job.TimeoutMs = &n
+		}
+	}
+	if v, ok := data["visibility_timeout_ms"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			job.VisibilityTimeoutMs = &n
+		}
+	}
+}
+
+// readJobCounterFields restores the attempt counter and retry delay.
+func readJobCounterFields(job *core.Job, data map[string]string) {
+	if v, ok := data["attempt"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			slog.Warn("codec: invalid attempt value", "job_id", job.ID, "value", v, "error", err)
+		}
+		job.Attempt = n
+	}
+	if v, ok := data["retry_delay_ms"]; ok && v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			job.RetryDelayMs = &n
+		}
+	}
+}
+
+// readJobPolicyFields restores the structured policy fields, logging parse errors.
+func readJobPolicyFields(job *core.Job, data map[string]string) {
 	if v, ok := data["tags"]; ok && v != "" {
 		var tags []string
 		if err := json.Unmarshal([]byte(v), &tags); err != nil {
@@ -202,25 +277,26 @@ func hashToJob(data map[string]string) *core.Job {
 			job.Unique = &unique
 		}
 	}
-	if v, ok := data["expires_at"]; ok && v != "" {
-		job.ExpiresAt = v
-	}
+}
+
+// readJobRawArrayFields restores the raw JSON-array fields (best-effort).
+func readJobRawArrayFields(job *core.Job, data map[string]string) {
 	if v, ok := data["error_history"]; ok && v != "" {
 		var errors []json.RawMessage
 		if json.Unmarshal([]byte(v), &errors) == nil {
 			job.Errors = errors
 		}
 	}
-	if v, ok := data["retry_delay_ms"]; ok && v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			job.RetryDelayMs = &n
+	if v, ok := data["parent_results"]; ok && v != "" {
+		var pr []json.RawMessage
+		if json.Unmarshal([]byte(v), &pr) == nil {
+			job.ParentResults = pr
 		}
 	}
-	if v, ok := data["visibility_timeout_ms"]; ok && v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			job.VisibilityTimeoutMs = &n
-		}
-	}
+}
+
+// readJobWorkflowFields restores workflow linkage fields.
+func readJobWorkflowFields(job *core.Job, data map[string]string) {
 	if v, ok := data["workflow_id"]; ok && v != "" {
 		job.WorkflowID = v
 	}
@@ -231,14 +307,10 @@ func hashToJob(data map[string]string) *core.Job {
 		}
 		job.WorkflowStep = n
 	}
-	if v, ok := data["parent_results"]; ok && v != "" {
-		var pr []json.RawMessage
-		if json.Unmarshal([]byte(v), &pr) == nil {
-			job.ParentResults = pr
-		}
-	}
+}
 
-	// Restore unknown fields
+// readJobUnknownFields restores forward-compatible unknown fields (x: prefix).
+func readJobUnknownFields(job *core.Job, data map[string]string) {
 	job.UnknownFields = make(map[string]json.RawMessage)
 	for k, v := range data {
 		if len(k) > 2 && k[:2] == "x:" {
@@ -248,6 +320,4 @@ func hashToJob(data map[string]string) *core.Job {
 	if len(job.UnknownFields) == 0 {
 		job.UnknownFields = nil
 	}
-
-	return job
 }

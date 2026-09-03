@@ -43,17 +43,41 @@ local next_attempt_at_ms = tonumber(ARGV[6])
 local prefix = "ojs:"
 local job_key = prefix .. "job:" .. job_id
 
--- Read current state
-local state = redis.call("HGET", job_key, "state")
-if not state or state == false then
-    return {1}
+local function key_type(key)
+    return redis.call("TYPE", key).ok
 end
 
+local job_type = key_type(job_key)
+if job_type == "none" then
+    return {1}
+end
+if job_type ~= "hash" then
+    return redis.error_reply("nack retry job key must be a hash")
+end
+local state = redis.call("HGET", job_key, "state")
 if state ~= "active" then
     return {2, state}
 end
 
 local queue = redis.call("HGET", job_key, "queue")
+local active_key = prefix .. "queue:" .. queue .. ":active"
+local visibility_key = prefix .. "visibility:" .. job_id
+local retry_key = prefix .. "retry"
+local active_type = key_type(active_key)
+if active_type ~= "none" and active_type ~= "set" then
+    return redis.error_reply("nack retry active key must be a set")
+end
+local visibility_type = key_type(visibility_key)
+if visibility_type ~= "none" and visibility_type ~= "string" then
+    return redis.error_reply("nack retry visibility key must be a string")
+end
+local retry_type = key_type(retry_key)
+if retry_type ~= "none" and retry_type ~= "zset" then
+    return redis.error_reply("nack retry retry key must be a sorted set")
+end
+if next_attempt_at_ms == nil then
+    return redis.error_reply("nack retry next-attempt score must be numeric")
+end
 
 -- Update job state
 redis.call("HSET", job_key,
@@ -67,10 +91,10 @@ if error_json ~= "" then
 end
 
 -- Remove from active, delete visibility
-redis.call("SREM", prefix .. "queue:" .. queue .. ":active", job_id)
-redis.call("DEL", prefix .. "visibility:" .. job_id)
+redis.call("SREM", active_key, job_id)
+redis.call("DEL", visibility_key)
 
 -- Add to retry sorted set
-redis.call("ZADD", prefix .. "retry", next_attempt_at_ms, job_id)
+redis.call("ZADD", retry_key, next_attempt_at_ms, job_id)
 
 return {0, queue}

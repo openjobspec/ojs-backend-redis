@@ -5,6 +5,7 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"sync"
 	"testing"
 
@@ -15,21 +16,30 @@ import (
 	"github.com/openjobspec/ojs-backend-redis/internal/core"
 )
 
-// setupTestBackend starts a Redis testcontainer and returns a connected RedisBackend.
+// setupTestBackend uses REDIS_URL when CI provisions Redis, otherwise it starts
+// a testcontainer for local integration runs.
 func setupTestBackend(t *testing.T) *RedisBackend {
 	t.Helper()
 	ctx := context.Background()
+	redisURL := os.Getenv("REDIS_URL")
 
-	redisC, err := redismodule.Run(ctx, "redis:7-alpine")
-	require.NoError(t, err)
-	t.Cleanup(func() { redisC.Terminate(ctx) })
+	if redisURL == "" {
+		redisC, err := redismodule.Run(ctx, "redis:7-alpine")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = redisC.Terminate(ctx) })
 
-	endpoint, err := redisC.Endpoint(ctx, "")
-	require.NoError(t, err)
+		endpoint, err := redisC.Endpoint(ctx, "")
+		require.NoError(t, err)
+		redisURL = "redis://" + endpoint
+	}
 
-	backend, err := New(BackendConfig{RedisURL: "redis://" + endpoint})
+	backend, err := New(BackendConfig{RedisURL: redisURL})
 	require.NoError(t, err)
-	t.Cleanup(func() { backend.Close() })
+	require.NoError(t, backend.client.FlushDB(ctx).Err())
+	t.Cleanup(func() {
+		_ = backend.client.FlushDB(ctx).Err()
+		_ = backend.Close()
+	})
 
 	return backend
 }
@@ -717,11 +727,11 @@ func TestConcurrentOperations(t *testing.T) {
 		ctx := context.Background()
 
 		jobs := []*core.Job{
-			{Type: "batch.1", Args: json.RawMessage(`{"n":1}`), Queue: "batch-atom-q"},
-			{Type: "batch.2", Args: json.RawMessage(`{"n":2}`), Queue: "batch-atom-q"},
-			{Type: "batch.3", Args: json.RawMessage(`{"n":3}`), Queue: "batch-atom-q"},
-			{Type: "batch.4", Args: json.RawMessage(`{"n":4}`), Queue: "batch-atom-q"},
-			{Type: "batch.5", Args: json.RawMessage(`{"n":5}`), Queue: "batch-atom-q"},
+			{Type: "batch.one", Args: json.RawMessage(`[1]`), Queue: "batch-atom-q"},
+			{Type: "batch.two", Args: json.RawMessage(`[2]`), Queue: "batch-atom-q"},
+			{Type: "batch.three", Args: json.RawMessage(`[3]`), Queue: "batch-atom-q"},
+			{Type: "batch.four", Args: json.RawMessage(`[4]`), Queue: "batch-atom-q"},
+			{Type: "batch.five", Args: json.RawMessage(`[5]`), Queue: "batch-atom-q"},
 		}
 
 		results, err := b.PushBatch(ctx, jobs)
@@ -761,7 +771,7 @@ func TestConcurrentOperations(t *testing.T) {
 				for j := 0; j < batchSize; j++ {
 					jobs[j] = &core.Job{
 						Type:  "conc.batch",
-						Args:  json.RawMessage(`{}`),
+						Args:  json.RawMessage(`[]`),
 						Queue: "conc-batch-q",
 					}
 				}

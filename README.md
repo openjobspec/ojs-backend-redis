@@ -23,7 +23,7 @@ A Redis-backed implementation of the [OpenJobSpec (OJS)](https://github.com/open
 
 ## Prerequisites
 
-- **Go** 1.23 or later
+- **Go** 1.25 or later
 - **Redis** 7.x
 - **Docker** and **Docker Compose** (optional, for containerized setup)
 
@@ -351,4 +351,3 @@ You can also use the legacy env vars `OJS_OTEL_ENABLED=true` and `OJS_OTEL_ENDPO
 ## License
 
 See the [OpenJobSpec](https://github.com/openjobspec) organization for licensing details.
-
